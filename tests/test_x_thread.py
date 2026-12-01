@@ -113,12 +113,37 @@ class RemoteInputValidationTests(unittest.TestCase):
         payload = {
             "mediaDetails": [
                 {"type": "photo", "media_url_https": "https://pbs.twimg.com/media/a.jpg"},
+                {"type": "photo", "media_url_https": "https://attacker.example/media/evil.jpg"},
+                {"type": "photo", "media_url_https": "https://pbs.twimg.com.evil.example/media/evil.jpg"},
                 {"type": "video", "media_url_https": "https://pbs.twimg.com/media/b.mp4"},
             ]
         }
         result = x_thread.photos_of(payload)
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["url"], "https://pbs.twimg.com/media/a.jpg")
+
+    def test_malicious_quote_id_is_discarded(self):
+        payload = {
+            "id_str": "123456789",
+            "user": {"screen_name": "valid_user"},
+            "quoted_tweet": {
+                "id_str": "../../outside",
+                "user": {"screen_name": "valid_user"},
+                "text": "quoted",
+            },
+        }
+        self.assertEqual(x_thread.to_tweet(payload)["quotes"], [])
+
+    def test_media_path_rejects_path_traversal_id(self):
+        with self.assertRaises(ValueError):
+            x_thread._media_path("../../outside", 1, "https://pbs.twimg.com/media/a.jpg")
+
+    def test_terminal_control_characters_are_stripped(self):
+        original = "safe\x1b[31m red\x1b]52;clipboard\x07\nnext"
+        cleaned = x_thread.safe_text(original)
+        self.assertNotIn("\x1b", cleaned)
+        self.assertNotIn("\x07", cleaned)
+        self.assertIn("\n", cleaned)
 
 
 class DnsParserTests(unittest.TestCase):

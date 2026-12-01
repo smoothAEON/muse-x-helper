@@ -32,7 +32,7 @@ import os
 import re
 import sys
 import time
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
 
 import requests
 from PIL import Image
@@ -48,6 +48,12 @@ HEADERS = {"User-Agent": UA, "Accept-Language": "en-US"}
 EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_RATE_LIMITED = 5
+SHORTCODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+INSTAGRAM_PAGE_HOSTS = {"instagram.com", "www.instagram.com", "m.instagram.com"}
+INSTAGRAM_CDN_SUFFIXES = (".cdninstagram.com", ".fbcdn.net")
+MAX_PAGE_BYTES = 5 * 1024 * 1024
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_REDIRECTS = 3
 
 
 class RateLimited(Exception):
@@ -57,12 +63,50 @@ class RateLimited(Exception):
 
 
 def shortcode_from_permalink(url):
-    if not url:
+    if not isinstance(url, str) or not url:
         return None
-    parts = [p for p in urlparse(url).path.split("/") if p]
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except (TypeError, ValueError):
+        return None
+    if (
+        parsed.scheme.lower() != "https"
+        or parsed.hostname not in INSTAGRAM_PAGE_HOSTS
+        or parsed.username or parsed.password
+        or port not in (None, 443)
+    ):
+        return None
+    parts = [p for p in parsed.path.split("/") if p]
     if len(parts) >= 2 and parts[0] in ("p", "reel", "reels"):
-        return parts[1]
+        shortcode = parts[1]
+        return shortcode if SHORTCODE_RE.fullmatch(shortcode) else None
     return None
+
+
+def approved_fetch_url(url):
+    """Allow only Instagram pages and their known media CDN domains."""
+    if not isinstance(url, str):
+        return False
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except (TypeError, ValueError):
+        return False
+    host = (parsed.hostname or "").lower()
+    approved_host = (
+        host in INSTAGRAM_PAGE_HOSTS
+        or host == "cdninstagram.com"
+        or any(host.endswith(suffix) for suffix in INSTAGRAM_CDN_SUFFIXES)
+        or host == "fbcdn.net"
+    )
+    return (
+        parsed.scheme.lower() == "https"
+        and approved_host
+        and not parsed.username
+        and not parsed.password
+        and port in (None, 443)
+    )
 
 
 def load_manifest():
@@ -81,19 +125,67 @@ def save_manifest(manifest):
 
 
 def get(session, url, *, binary=False):
-    """One GET with a single retry on transient network errors only."""
-    last_exc = None
-    for attempt in range(2):
-        try:
-            resp = session.get(url, headers=HEADERS, timeout=25)
-        except requests.RequestException as exc:
-            last_exc = exc
+    """Fetch an approved Instagram/CDN URL with bounded redirects and body size."""
+    current = url
+    max_bytes = MAX_IMAGE_BYTES if binary else MAX_PAGE_BYTES
+    for _redirect in range(MAX_REDIRECTS + 1):
+        if not approved_fetch_url(current):
+            raise ValueError("refusing non-allowlisted Instagram fetch URL")
+        response = None
+        last_exc = None
+        for _attempt in range(2):
+            try:
+                response = session.get(
+                    current,
+                    headers=HEADERS,
+                    timeout=25,
+                    stream=True,
+                    allow_redirects=False,
+                )
+                break
+            except requests.RequestException as exc:
+                last_exc = exc
+        if response is None:
+            raise last_exc or RuntimeError("Instagram request failed")
+        if response.status_code in (429, 403):
+            response.close()
+            raise RateLimited(response.status_code, current)
+        if response.status_code in (301, 302, 303, 307, 308):
+            location = response.headers.get("Location")
+            response.close()
+            if not location:
+                raise ValueError("Instagram returned a redirect without a Location")
+            current = urljoin(current, location)
             continue
-        if resp.status_code in (429, 403):
-            raise RateLimited(resp.status_code, url)
-        resp.raise_for_status()
-        return resp.content if binary else resp.text
-    raise last_exc
+        try:
+            response.raise_for_status()
+            content_length = response.headers.get("Content-Length")
+            try:
+                declared = int(content_length) if content_length else None
+            except (TypeError, ValueError):
+                declared = None
+            if declared is not None and declared > max_bytes:
+                raise ValueError(f"Instagram response exceeds {max_bytes} bytes")
+            chunks = []
+            total = 0
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"Instagram response exceeds {max_bytes} bytes")
+                chunks.append(chunk)
+            body = b"".join(chunks)
+            if binary:
+                return body
+            encoding = response.encoding or "utf-8"
+            try:
+                return body.decode(encoding, "replace")
+            except LookupError:
+                return body.decode("utf-8", "replace")
+        finally:
+            response.close()
+    raise ValueError(f"Instagram redirect limit ({MAX_REDIRECTS}) exceeded")
 
 
 DISPLAY_URL_RE = re.compile(r'\\"display_url\\":\\"(https:[^"]+?)\\"')
@@ -159,6 +251,8 @@ def save_small(data, dest):
 
 def fetch_post(session, shortcode, *, want_children, expected_children=None):
     """Fetch one post. Returns (files, note). Raises RateLimited."""
+    if not isinstance(shortcode, str) or not SHORTCODE_RE.fullmatch(shortcode):
+        raise ValueError("invalid Instagram shortcode")
     out_dir = os.path.join(MEDIA_ROOT, shortcode)
     os.makedirs(out_dir, exist_ok=True)
     rep = os.path.join(out_dir, "1-small.jpg")
@@ -235,9 +329,14 @@ def main(argv=None):
 
     def handle(item, shortcode, want_children):
         nonlocal done, failed
-        files, note = fetch_post(
-            session, shortcode, want_children=want_children,
-            expected_children=item.get("n_children") if item else None)
+        try:
+            files, note = fetch_post(
+                session, shortcode, want_children=want_children,
+                expected_children=item.get("n_children") if item else None)
+        except ValueError as exc:
+            failed += 1
+            print(f"[REJECT] {shortcode}: {exc}", file=sys.stderr)
+            return
         if files:
             record(manifest, item, shortcode, files, note)
             done += 1

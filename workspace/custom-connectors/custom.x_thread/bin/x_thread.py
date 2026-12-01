@@ -84,6 +84,63 @@ def id_cmp_key(post_id: str):
     return (len(post_id), post_id)
 
 
+def valid_post_id(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9]{5,25}", value) is not None
+
+
+def safe_author(value) -> str:
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_]{1,15}", value):
+        return value
+    return "unknown"
+
+
+def safe_text(value) -> str:
+    """Strip terminal control characters from untrusted remote text."""
+    if not isinstance(value, str):
+        return ""
+    return "".join(
+        ch for ch in value
+        if ch in "\n\r\t" or (ord(ch) >= 32 and not 127 <= ord(ch) <= 159)
+    )
+
+
+def safe_external_url(value) -> bool:
+    """Allow ordinary HTTP(S) links only; reject credentials and odd ports."""
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = urlparse(value)
+        port = parsed.port
+    except (TypeError, ValueError):
+        return False
+    return (
+        parsed.scheme.lower() in ("http", "https")
+        and bool(parsed.hostname)
+        and not parsed.username
+        and not parsed.password
+        and port in (None, 80, 443)
+    )
+
+
+def is_pbs_media_url(value) -> bool:
+    """Only accept X photo URLs on the expected HTTPS media host."""
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = urlparse(value)
+        port = parsed.port
+    except (TypeError, ValueError):
+        return False
+    return (
+        parsed.scheme.lower() == "https"
+        and parsed.hostname == "pbs.twimg.com"
+        and not parsed.username
+        and not parsed.password
+        and port in (None, 443)
+        and parsed.path.startswith("/media/")
+    )
+
+
 def _status_parts(raw_url: str, allowed_hosts: set):
     """Parse one allowlisted status URL without accepting embedded URLs."""
     try:
@@ -383,8 +440,9 @@ def links_of(j) -> list:
         if not isinstance(e, dict):
             continue
         expanded = e.get("expanded_url") or e.get("media_url_https")
-        if e.get("url") and expanded:
-            out.append({"tco": e["url"], "url": expanded})
+        tco = e.get("url")
+        if safe_external_url(tco) and safe_external_url(expanded):
+            out.append({"tco": tco, "url": expanded})
     return out
 
 
@@ -400,7 +458,7 @@ def photos_of(j) -> list:
         if not isinstance(m, dict) or m.get("type") != "photo":
             continue
         url = m.get("media_url_https")
-        if not url:
+        if not is_pbs_media_url(url):
             continue
         info = m.get("original_info") or {}
         out.append(
@@ -412,23 +470,30 @@ def photos_of(j) -> list:
 def expand_links(text: str, links: list) -> str:
     out = text
     for link in sorted(links, key=lambda l: -len(l["tco"])):
-        if link["tco"] in out:
-            out = out.replace(link["tco"], link["url"])
-    return out
+        tco, target = link.get("tco"), link.get("url")
+        if (
+            isinstance(tco, str) and tco.startswith("https://t.co/")
+            and safe_external_url(target) and tco in out
+        ):
+            out = out.replace(tco, target)
+    return safe_text(out)
 
 
 def to_tweet(j) -> dict:
     quoted = (j or {}).get("quoted_tweet") or {}
+    if not isinstance(quoted, dict):
+        quoted = {}
     quotes = []
-    if quoted.get("id_str"):
+    quoted_id = quoted.get("id_str")
+    if valid_post_id(quoted_id):
         quotes.append(
             {
-                "id": str(quoted["id_str"]),
-                "author": (quoted.get("user") or {}).get("screen_name") or "?",
+                "id": quoted_id,
+                "author": safe_author((quoted.get("user") or {}).get("screen_name")),
                 "favorite_count": quoted.get("favorite_count")
                 if isinstance(quoted.get("favorite_count"), int)
                 else None,
-                "text": quoted.get("text") or "",
+                "text": safe_text(quoted.get("text") or ""),
                 "links": links_of(quoted),
                 "media": photos_of(quoted),
             }
@@ -436,18 +501,19 @@ def to_tweet(j) -> dict:
     article = (j or {}).get("article") or {}
     return {
         "id": j["id_str"],
-        "author": (j.get("user") or {}).get("screen_name") or "?",
-        "created_at": j.get("created_at"),
+        "author": safe_author((j.get("user") or {}).get("screen_name")),
+        "created_at": safe_text(j.get("created_at") or ""),
         "favorite_count": j.get("favorite_count")
         if isinstance(j.get("favorite_count"), int)
         else None,
-        "text": j.get("text") or "",
+        "text": safe_text(j.get("text") or ""),
         "is_note": "note_tweet" in j,
         "is_article": bool(article),
-        "article_title": article.get("title"),
-        "article_preview": article.get("preview_text"),
+        "article_title": safe_text(article.get("title") or ""),
+        "article_preview": safe_text(article.get("preview_text") or ""),
         "full_text": None,
-        "parent": j.get("in_reply_to_status_id_str") or None,
+        "parent": j.get("in_reply_to_status_id_str")
+        if valid_post_id(j.get("in_reply_to_status_id_str")) else None,
         "quotes": quotes,
         "links": links_of(j),
         "media": photos_of(j),
@@ -525,7 +591,10 @@ def links_from_html(html: str) -> list:
     for m in EXPANDED_RE.finditer(un):
         url = json_str(m.group(1))
         tco = json_str(m.group(2))
-        if url is None or tco is None or not tco.startswith("https://t.co/"):
+        if (
+            url is None or not safe_external_url(url)
+            or tco is None or not tco.startswith("https://t.co/")
+        ):
             continue
         if tco in seen:
             continue
@@ -582,7 +651,7 @@ def article_code_blocks(page_html: str) -> list:
         pre_end = un.find("</pre>", pre_start)
         if pre_end < 0:
             continue
-        text = htmlmod.unescape(re.sub(r"<[^>]+>", "", un[pre_start:pre_end])).strip()
+        text = safe_text(htmlmod.unescape(re.sub(r"<[^>]+>", "", un[pre_start:pre_end])).strip())
         if text and text not in codes:
             codes.append(text)
     return codes
@@ -607,7 +676,7 @@ def article_full_text(html: str, title, preview):
         if not isinstance(b, dict):
             continue
         btype = b.get("type") or "unstyled"
-        text = b.get("text") or ""
+        text = safe_text(b.get("text") or "")
         if btype == "atomic":
             parts.append(("atomic", None))
             continue
@@ -632,9 +701,10 @@ def article_full_text(html: str, title, preview):
         for code in codes:
             parts.append(("text", f"```\n{code}\n```"))
     body = "\n\n".join(v for kind, v in parts if kind == "text")
+    title = safe_text(title or "")
     if title and norm(title) not in norm(body):
         body = f"# {title}\n\n{body}"
-    return body
+    return safe_text(body)
 
 
 # --- thread assembly ---------------------------------------------------------
@@ -806,24 +876,25 @@ def build(start_id: str) -> Thread:
         if j and "__status" not in j:
             entry = info.get(qid)
             if entry:
-                entry["q"]["author"] = (j.get("user") or {}).get("screen_name") or entry["q"]["author"]
-                entry["q"]["text"] = j.get("text") or entry["q"]["text"]
+                entry["q"]["author"] = safe_author((j.get("user") or {}).get("screen_name"))
+                entry["q"]["text"] = safe_text(j.get("text") or entry["q"]["text"])
                 entry["q"]["links"] = links_of(j)
                 entry["q"]["media"] = photos_of(j)
                 if isinstance(j.get("favorite_count"), int):
                     entry["q"]["favorite_count"] = j["favorite_count"]
             qt = j.get("quoted_tweet") or {}
-            if qt.get("id_str"):
-                nid = str(qt["id_str"])
+            nested_quote_id = qt.get("id_str")
+            if valid_post_id(nested_quote_id):
+                nid = nested_quote_id
                 if nid not in info:
                     info[nid] = {
                         "q": {
                             "id": nid,
-                            "author": (qt.get("user") or {}).get("screen_name") or "?",
+                            "author": safe_author((qt.get("user") or {}).get("screen_name")),
                             "favorite_count": qt.get("favorite_count")
                             if isinstance(qt.get("favorite_count"), int)
                             else None,
-                            "text": qt.get("text") or "",
+                            "text": safe_text(qt.get("text") or ""),
                             "links": links_of(qt),
                             "media": photos_of(qt),
                         },
@@ -861,6 +932,12 @@ def supported_photo_bytes(data: bytes) -> bool:
 
 
 def _media_path(post_id: str, index: int, url: str) -> str:
+    if not valid_post_id(post_id):
+        raise ValueError("invalid post ID for media path")
+    if not isinstance(index, int) or index < 1:
+        raise ValueError("invalid media index")
+    if not is_pbs_media_url(url):
+        raise ValueError("media URL is not an approved pbs.twimg.com URL")
     ext = os.path.splitext(urlparse(url).path)[1].lower()
     if ext not in (".jpg", ".jpeg", ".png", ".webp"):
         ext = ".jpg"
@@ -888,10 +965,16 @@ def fetch_media(posts) -> list:
     capped = False
     for p in posts:
         files = []
+        if not valid_post_id(p.get("id")):
+            failed += 1
+            continue
         for i, m in enumerate(p.get("media") or []):
             if count >= MEDIA_MAX_FILES:
                 capped = True
                 break
+            if not isinstance(m, dict) or not is_pbs_media_url(m.get("url")):
+                failed += 1
+                continue
             path = _media_path(p["id"], i + 1, m["url"])
             if not (os.path.isfile(path) and os.path.getsize(path) > 0):
                 req = urlparse(m["url"]).path + f"?name={MEDIA_VARIANT}"
@@ -943,7 +1026,7 @@ def fetch_media(posts) -> list:
 
 
 def post_text(p: dict) -> str:
-    return expand_links(p.get("full_text") or p["text"], p["links"])
+    return safe_text(expand_links(p.get("full_text") or p["text"], p["links"]))
 
 
 def render(t: Thread) -> str:
@@ -1012,7 +1095,7 @@ def to_json(t: Thread) -> dict:
     def shape(p, full=False, fav=True):
         d = {
             "id": p["id"],
-            "author": p["author"],
+            "author": safe_author(p["author"]),
             "created_at": p.get("created_at"),
             "text": post_text(p),
             "is_note": p["is_note"],
@@ -1020,7 +1103,7 @@ def to_json(t: Thread) -> dict:
             "article_title": p.get("article_title"),
             "note_completed": bool(p.get("full_text")),
             "parent": p["parent"],
-            "url": f"https://x.com/{p['author']}/status/{p['id']}",
+            "url": f"https://x.com/{safe_author(p['author'])}/status/{p['id']}",
         }
         if fav and isinstance(p.get("favorite_count"), int):
             d["favorite_count"] = p["favorite_count"]
@@ -1031,10 +1114,10 @@ def to_json(t: Thread) -> dict:
     def _shape_quoted(q):
         d = {
             "id": q["id"],
-            "author": q["author"],
-            "text": expand_links(q["text"], q["links"]),
+            "author": safe_author(q["author"]),
+            "text": safe_text(expand_links(q["text"], q["links"])),
             "quote_of": q["quote_of"],
-            "url": f"https://x.com/{q['author']}/status/{q['id']}",
+            "url": f"https://x.com/{safe_author(q['author'])}/status/{q['id']}",
         }
         if isinstance(q.get("favorite_count"), int):
             d["favorite_count"] = q["favorite_count"]
@@ -1150,7 +1233,7 @@ def main(argv=None) -> int:
                 "text": post_text(p), "is_note": p["is_note"],
                 "is_article": p["is_article"], "article_title": p["article_title"],
                 "parent": p["parent"],
-                "url": f"https://x.com/{p['author']}/status/{p['id']}",
+                "url": f"https://x.com/{safe_author(p['author'])}/status/{p['id']}",
             }
             if isinstance(p.get("favorite_count"), int):
                 pd["favorite_count"] = p["favorite_count"]
