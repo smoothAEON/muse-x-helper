@@ -10,7 +10,7 @@ Reads public X posts and reconstructs author threads, visible replies, quoted po
 
 - No X account, cookies, login, API key, or third-party Python packages are required.
 - Uses X's undocumented public syndication endpoint and public status pages. X may change or disable these interfaces without notice.
-- Runs one request at a time. Thread reconstruction is bounded; nested quoted-post traversal and page candidate expansion have explicit limits.
+- Runs one request at a time. Thread reconstruction is bounded by a 500-post parent walk, 12 downward hops, 100 candidates per page, 100 quoted posts and 1,000 total syndication lookups per build.
 - `--media` is opt-in and downloads at most 20 photo files per run.
 - The default HTTP transport respects the configured HTTPS proxy.
 - Direct-network mode is retained for advanced users but requires both the command-line flag and the environment variable `X_THREAD_ALLOW_DIRECT_NETWORK=1`. It bypasses the configured proxy; do not enable it casually.

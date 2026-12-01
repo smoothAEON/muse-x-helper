@@ -27,6 +27,7 @@ import random
 import socket
 import ssl
 import struct
+import re
 
 RESOLVER_NAME = "cloudflare-dns.com"
 RESOLVER_IPS = ["2606:4700:4700::1111", "2606:4700:4700::1001"]
@@ -82,6 +83,16 @@ def _load_zone(path):
 # --- DNS over HTTPS (wire format, direct to the resolver) -------------------
 
 def _dns_packet(name: str, qtype: int) -> bytes:
+    """Build a DNS query only for a syntactically valid hostname."""
+    if not isinstance(name, str) or not name or len(name) > 253:
+        raise DirectError("dns: invalid hostname")
+    labels = name.rstrip(".").split(".")
+    if not labels or any(
+        not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+        for label in labels
+    ):
+        raise DirectError("dns: invalid hostname")
+    name = name.rstrip(".")
     tid = random.randint(0, 0xFFFF)
     hdr = struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0)
     qname = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\x00"
@@ -130,6 +141,8 @@ def _parse_answers(data: bytes):
     off = 12
     for _ in range(qd):
         _, off = _read_name(data, off)
+        if off + 4 > len(data):
+            raise DirectError("dns: truncated question")
         off += 4
     addrs, cnames = [], []
     for _ in range(an):
@@ -139,6 +152,8 @@ def _parse_answers(data: bytes):
         rtype, _rclass, _ttl, rdlen = struct.unpack(">HHIH", data[off:off + 10])
         off += 10
         rdata_off = off
+        if off + rdlen > len(data):
+            raise DirectError("dns: truncated resource record")
         rdata = data[off:off + rdlen]
         off += rdlen
         if rtype == 28 and len(rdata) == 16:
@@ -168,8 +183,11 @@ def _doh_query(name: str, qtype: int) -> bytes:
                 },
             )
             res = conn.getresponse()
-            data = res.read()
+            # DNS messages over TCP are limited to 65,535 octets.
+            data = res.read(65536)
             conn.close()
+            if len(data) > 65535:
+                raise DirectError("doh: response exceeds DNS message limit")
             if res.status == 200:
                 return data
             last = DirectError(f"doh: status {res.status}")

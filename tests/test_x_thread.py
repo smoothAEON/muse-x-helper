@@ -109,19 +109,43 @@ class RemoteInputValidationTests(unittest.TestCase):
         self.assertEqual(result, "<html>ok</html>")
         self.assertEqual(stub.path, "/valid_user/status/123456789")
 
-    def test_photos_only(self):
+    def test_photos_only_and_host_allowlist(self):
         payload = {
             "mediaDetails": [
                 {"type": "photo", "media_url_https": "https://pbs.twimg.com/media/a.jpg"},
-                {"type": "video", "media_url_https": "https://pbs.twimg.com/media/b.mp4"},
+                {"type": "photo", "media_url_https": "https://evil.example/a.jpg"},
+                {"type": "photo", "media_url_https": "http://pbs.twimg.com/media/b.jpg"},
+                {"type": "photo", "media_url_https": "https://pbs.twimg.com.evil.example/a.jpg"},
+                {"type": "photo", "media_url_https": "https://user@pbs.twimg.com/a.jpg"},
+                {"type": "video", "media_url_https": "https://pbs.twimg.com/media/c.mp4"},
             ]
         }
         result = x_thread.photos_of(payload)
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["url"], "https://pbs.twimg.com/media/a.jpg")
+        self.assertTrue(x_thread.is_allowed_media_url("https://pbs.twimg.com/media/a.jpg"))
+        self.assertFalse(x_thread.is_allowed_media_url("https://evil.example/a.jpg"))
+        self.assertFalse(x_thread.is_allowed_media_url("http://pbs.twimg.com/media/a.jpg"))
+        self.assertFalse(x_thread.is_allowed_media_url("https://pbs.twimg.com.evil.example/a.jpg"))
+        self.assertFalse(x_thread.is_allowed_media_url("https://user@pbs.twimg.com/a.jpg"))
+
+
+class FetchBudgetTests(unittest.TestCase):
+    def test_syndication_fetch_budget_is_enforced(self):
+        thread = x_thread.Thread("123456789")
+        with mock.patch.object(x_thread.SYND, "fetch", return_value=None) as fetch:
+            for _ in range(x_thread.MAX_SYNDICATION_FETCHES + 5):
+                x_thread.fetch_syndication(thread, "123456789")
+        self.assertEqual(fetch.call_count, x_thread.MAX_SYNDICATION_FETCHES)
+        self.assertEqual(thread.fetch_count, x_thread.MAX_SYNDICATION_FETCHES)
+        self.assertTrue(thread.fetch_limit_reached)
 
 
 class DnsParserTests(unittest.TestCase):
+    def test_dns_query_rejects_invalid_hostname(self):
+        with self.assertRaises(directnet.DirectError):
+            directnet._dns_packet("not a hostname", 1)
+
     def test_dns_compression_loop_is_rejected(self):
         packet = b"\x00" * 12 + b"\xc0\x0c"
         with self.assertRaises(directnet.DirectError):

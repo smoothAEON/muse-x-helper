@@ -53,6 +53,7 @@ MAX_HOPS = 12
 MAX_THREAD_POSTS = 500
 MAX_CANDIDATES_PER_PAGE = 100
 MAX_QUOTED_POSTS = 100
+MAX_SYNDICATION_FETCHES = 1000
 MAX_RESPONSE_BYTES = 25 * 1024 * 1024
 PAGE_ATTEMPTS = 4
 SYND_TIMEOUT = 10
@@ -376,36 +377,77 @@ def fetch_page(post_id: str, author: str) -> str:
 # --- payload shaping ---------------------------------------------------------
 
 
+def _safe_author(value) -> str:
+    """Return a display-safe X handle; never trust a remote value as a path."""
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_]{1,15}", value):
+        return value
+    return "?"
+
+
+def is_allowed_media_url(value: str) -> bool:
+    """Accept only HTTPS media URLs on the official X media host."""
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = urlparse(value)
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme.lower() == "https"
+        and (parsed.hostname or "").lower() == "pbs.twimg.com"
+        and port in (None, 443)
+        and not parsed.username
+        and not parsed.password
+    )
+
+
 def links_of(j) -> list:
     out = []
-    entities = (j or {}).get("entities") or {}
-    for e in list(entities.get("urls") or []) + list(entities.get("media") or []):
+    if not isinstance(j, dict):
+        return out
+    entities = j.get("entities") or {}
+    if not isinstance(entities, dict):
+        return out
+    urls = entities.get("urls") or []
+    media = entities.get("media") or []
+    if not isinstance(urls, list):
+        urls = []
+    if not isinstance(media, list):
+        media = []
+    for e in urls + media:
         if not isinstance(e, dict):
             continue
+        tco = e.get("url")
         expanded = e.get("expanded_url") or e.get("media_url_https")
-        if e.get("url") and expanded:
-            out.append({"tco": e["url"], "url": expanded})
+        if (
+            isinstance(tco, str)
+            and tco.startswith("https://t.co/")
+            and isinstance(expanded, str)
+            and expanded.startswith(("https://", "http://"))
+        ):
+            out.append({"tco": tco, "url": expanded})
     return out
 
 
 def photos_of(j) -> list:
-    """Photo attachments of a syndication payload, as download descriptors.
-
-    Only type "photo" entries are returned. Videos and animated GIFs are
-    dropped here, at the shaping boundary, so they never reach the media
-    download or the output at all: videos and GIFs are not supported.
-    """
+    """Return only photo descriptors hosted by the official X media CDN."""
     out = []
-    for m in (j or {}).get("mediaDetails") or []:
+    if not isinstance(j, dict):
+        return out
+    media_details = j.get("mediaDetails") or []
+    if not isinstance(media_details, list):
+        return out
+    for m in media_details:
         if not isinstance(m, dict) or m.get("type") != "photo":
             continue
         url = m.get("media_url_https")
-        if not url:
+        if not is_allowed_media_url(url):
             continue
         info = m.get("original_info") or {}
-        out.append(
-            {"url": url, "width": info.get("width"), "height": info.get("height")}
-        )
+        if not isinstance(info, dict):
+            info = {}
+        out.append({"url": url, "width": info.get("width"), "height": info.get("height")})
     return out
 
 
@@ -418,36 +460,52 @@ def expand_links(text: str, links: list) -> str:
 
 
 def to_tweet(j) -> dict:
-    quoted = (j or {}).get("quoted_tweet") or {}
+    if not isinstance(j, dict):
+        raise ValueError("invalid syndication payload")
+    quoted = j.get("quoted_tweet")
+    if not isinstance(quoted, dict):
+        quoted = {}
     quotes = []
-    if quoted.get("id_str"):
-        quotes.append(
-            {
-                "id": str(quoted["id_str"]),
-                "author": (quoted.get("user") or {}).get("screen_name") or "?",
-                "favorite_count": quoted.get("favorite_count")
-                if isinstance(quoted.get("favorite_count"), int)
-                else None,
-                "text": quoted.get("text") or "",
-                "links": links_of(quoted),
-                "media": photos_of(quoted),
-            }
+    quoted_id = quoted.get("id_str")
+    if isinstance(quoted_id, str) and re.fullmatch(r"[0-9]{5,25}", quoted_id):
+        quoted_user = quoted.get("user")
+        quoted_author = _safe_author(
+            quoted_user.get("screen_name") if isinstance(quoted_user, dict) else None
         )
-    article = (j or {}).get("article") or {}
+        quoted_text = quoted.get("text")
+        quotes.append({
+            "id": quoted_id,
+            "author": quoted_author,
+            "favorite_count": quoted.get("favorite_count")
+            if isinstance(quoted.get("favorite_count"), int) else None,
+            "text": quoted_text if isinstance(quoted_text, str) else "",
+            "links": links_of(quoted),
+            "media": photos_of(quoted),
+        })
+    article = j.get("article")
+    if not isinstance(article, dict):
+        article = {}
+    user = j.get("user")
+    author = _safe_author(user.get("screen_name") if isinstance(user, dict) else None)
+    text_value = j.get("text")
+    parent = j.get("in_reply_to_status_id_str")
+    if not isinstance(parent, str) or not re.fullmatch(r"[0-9]{5,25}", parent):
+        parent = None
+    title = article.get("title")
+    preview = article.get("preview_text")
     return {
         "id": j["id_str"],
-        "author": (j.get("user") or {}).get("screen_name") or "?",
+        "author": author,
         "created_at": j.get("created_at"),
         "favorite_count": j.get("favorite_count")
-        if isinstance(j.get("favorite_count"), int)
-        else None,
-        "text": j.get("text") or "",
+        if isinstance(j.get("favorite_count"), int) else None,
+        "text": text_value if isinstance(text_value, str) else "",
         "is_note": "note_tweet" in j,
         "is_article": bool(article),
-        "article_title": article.get("title"),
-        "article_preview": article.get("preview_text"),
+        "article_title": title if isinstance(title, str) else None,
+        "article_preview": preview if isinstance(preview, str) else None,
         "full_text": None,
-        "parent": j.get("in_reply_to_status_id_str") or None,
+        "parent": parent,
         "quotes": quotes,
         "links": links_of(j),
         "media": photos_of(j),
@@ -652,6 +710,18 @@ class Thread:
         self.uncompleted_longform = 0
         self.media_notes = []
         self.quoted_truncated = False
+        self.fetch_count = 0
+        self.fetch_limit_reached = False
+        self.thread_truncated = False
+
+
+def fetch_syndication(t: Thread, post_id: str):
+    """Fetch one post while enforcing a per-build upstream request budget."""
+    if t.fetch_count >= MAX_SYNDICATION_FETCHES:
+        t.fetch_limit_reached = True
+        return None
+    t.fetch_count += 1
+    return SYND.fetch(post_id)
 
 
 def adopt(t: Thread, post: dict, known: set) -> bool:
@@ -672,7 +742,9 @@ def adopt(t: Thread, post: dict, known: set) -> bool:
 def probe(t: Thread, ids: list, known: set) -> int:
     added = 0
     for post_id in ids:
-        j = SYND.fetch(post_id)
+        if t.fetch_limit_reached:
+            break
+        j = fetch_syndication(t, post_id)
         if not j or "__status" in j:
             t.excluded += 1
             known.add(post_id)
@@ -699,14 +771,20 @@ def build(start_id: str) -> Thread:
 
     # Feature 1, up: walk to the root.
     cur = start_id
-    while cur and cur not in known and len(t.posts) < MAX_THREAD_POSTS:
+    while (
+        cur and cur not in known
+        and len(t.posts) < MAX_THREAD_POSTS
+        and not t.fetch_limit_reached
+    ):
         known.add(cur)
-        j = SYND.fetch(cur)
+        j = fetch_syndication(t, cur)
         if not j or "__status" in j:
             t.excluded += 1
             break
         t.posts.append(to_tweet(j))
         cur = t.posts[-1]["parent"]
+    if t.fetch_limit_reached or (cur and len(t.posts) >= MAX_THREAD_POSTS):
+        t.thread_truncated = True
     if not t.posts:
         raise LookupError("start post unavailable")
     t.posts.sort(key=lambda p: id_cmp_key(p["id"]))
@@ -730,7 +808,7 @@ def build(start_id: str) -> Thread:
 
     # Feature 1, down: extend the author's self-chain to its end.
     for hop in range(MAX_HOPS):
-        if not t.posts:
+        if not t.posts or t.fetch_limit_reached:
             break
         newest = max(t.posts, key=lambda p: id_cmp_key(p["id"]))["id"]
         cands = []
@@ -750,7 +828,7 @@ def build(start_id: str) -> Thread:
     dlog(f"down-walk: posts={len(t.posts)} replies={len(t.replies)} excluded={t.excluded}")
 
     # Feature 2: replies visible on the start page.
-    if start_html:
+    if start_html and not t.fetch_limit_reached:
         extra = candidates_in(start_html, known, "0")[:MAX_CANDIDATES_PER_PAGE]
         if extra:
             probe(t, extra, known)
@@ -796,42 +874,54 @@ def build(start_id: str) -> Thread:
         t.quoted_truncated = True
     done = set()
     i = 0
-    while i < len(order) and i < MAX_QUOTED_POSTS:
+    while i < len(order) and i < MAX_QUOTED_POSTS and not t.fetch_limit_reached:
         qid = order[i]
         i += 1
         if qid in done:
             continue
         done.add(qid)
-        j = SYND.fetch(qid)
+        j = fetch_syndication(t, qid)
         if j and "__status" not in j:
             entry = info.get(qid)
             if entry:
-                entry["q"]["author"] = (j.get("user") or {}).get("screen_name") or entry["q"]["author"]
-                entry["q"]["text"] = j.get("text") or entry["q"]["text"]
+                user = j.get("user")
+                entry["q"]["author"] = _safe_author(
+                    user.get("screen_name") if isinstance(user, dict) else None
+                )
+                text_value = j.get("text")
+                entry["q"]["text"] = text_value if isinstance(text_value, str) else entry["q"]["text"]
                 entry["q"]["links"] = links_of(j)
                 entry["q"]["media"] = photos_of(j)
                 if isinstance(j.get("favorite_count"), int):
                     entry["q"]["favorite_count"] = j["favorite_count"]
-            qt = j.get("quoted_tweet") or {}
-            if qt.get("id_str"):
-                nid = str(qt["id_str"])
-                if nid not in info:
-                    info[nid] = {
-                        "q": {
-                            "id": nid,
-                            "author": (qt.get("user") or {}).get("screen_name") or "?",
-                            "favorite_count": qt.get("favorite_count")
-                            if isinstance(qt.get("favorite_count"), int)
-                            else None,
-                            "text": qt.get("text") or "",
-                            "links": links_of(qt),
-                            "media": photos_of(qt),
-                        },
-                        "quote_of": qid,
-                    }
-                    order.append(nid)
-                    if len(order) > MAX_QUOTED_POSTS:
-                        t.quoted_truncated = True
+            qt = j.get("quoted_tweet")
+            if isinstance(qt, dict):
+                nested_id = qt.get("id_str")
+                if isinstance(nested_id, str) and re.fullmatch(r"[0-9]{5,25}", nested_id):
+                    nid = nested_id
+                    if nid not in info:
+                        qt_user = qt.get("user")
+                        qt_author = _safe_author(
+                            qt_user.get("screen_name") if isinstance(qt_user, dict) else None
+                        )
+                        qt_text = qt.get("text")
+                        info[nid] = {
+                            "q": {
+                                "id": nid,
+                                "author": qt_author,
+                                "favorite_count": qt.get("favorite_count")
+                                if isinstance(qt.get("favorite_count"), int) else None,
+                                "text": qt_text if isinstance(qt_text, str) else "",
+                                "links": links_of(qt),
+                                "media": photos_of(qt),
+                            },
+                            "quote_of": qid,
+                        }
+                        order.append(nid)
+                        if len(order) > MAX_QUOTED_POSTS:
+                            t.quoted_truncated = True
+    if t.fetch_limit_reached and i < len(order):
+        t.quoted_truncated = True
     dlog(f"quoted walk: {len(info)} unique, {len(done)} refetched")
     for qid in order[:MAX_QUOTED_POSTS]:
         if qid in post_ids or any(c["id"] == qid for c in t.quoted):
@@ -892,6 +982,9 @@ def fetch_media(posts) -> list:
             if count >= MEDIA_MAX_FILES:
                 capped = True
                 break
+            if not is_allowed_media_url(m.get("url")):
+                failed += 1
+                continue
             path = _media_path(p["id"], i + 1, m["url"])
             if not (os.path.isfile(path) and os.path.getsize(path) > 0):
                 req = urlparse(m["url"]).path + f"?name={MEDIA_VARIANT}"
@@ -1001,6 +1094,16 @@ def render(t: Thread) -> str:
             f"quoted-post traversal reached the safety limit of {MAX_QUOTED_POSTS}; "
             "additional nested quotes may be missing."
         )
+    if t.thread_truncated:
+        notes.append(
+            f"thread retrieval reached the safety limit of {MAX_THREAD_POSTS} posts "
+            "or the overall fetch budget; some posts may be missing."
+        )
+    if t.fetch_limit_reached:
+        notes.append(
+            f"the overall syndication request budget of {MAX_SYNDICATION_FETCHES} "
+            "was reached; some candidates or nested quotes may be missing."
+        )
     notes += t.media_notes
     if notes:
         lines += ["", "[x-thread] notes:"]
@@ -1065,6 +1168,9 @@ def to_json(t: Thread) -> dict:
             "start_page_ok": t.start_page_ok,
             "uncompleted_longform": t.uncompleted_longform,
             "quoted_limit_reached": t.quoted_truncated,
+            "syndication_fetches": t.fetch_count,
+            "fetch_limit_reached": t.fetch_limit_reached,
+            "thread_truncated": t.thread_truncated,
         },
     }
 
