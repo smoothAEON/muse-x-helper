@@ -89,8 +89,10 @@ def _dns_packet(name: str, qtype: int) -> bytes:
 
 
 def _read_name(data: bytes, off: int):
+    """Decode a DNS name while bounding compression-pointer traversal."""
     labels = []
     jumped = None
+    jumps = 0
     while True:
         if off >= len(data):
             raise DirectError("dns: name out of bounds")
@@ -99,10 +101,22 @@ def _read_name(data: bytes, off: int):
             off += 1
             break
         if ln & 0xC0 == 0xC0:
+            if off + 1 >= len(data):
+                raise DirectError("dns: truncated compression pointer")
             ptr = struct.unpack(">H", data[off:off + 2])[0] & 0x3FFF
-            jumped = off + 2
+            if ptr >= len(data):
+                raise DirectError("dns: compression pointer out of bounds")
+            if jumped is None:
+                jumped = off + 2
+            jumps += 1
+            if jumps > 128:
+                raise DirectError("dns: compression pointer loop or excessive depth")
             off = ptr
             continue
+        if ln & 0xC0:
+            raise DirectError("dns: reserved label encoding")
+        if off + 1 + ln > len(data):
+            raise DirectError("dns: truncated label")
         labels.append(data[off + 1:off + 1 + ln].decode("utf-8", "replace"))
         off += 1 + ln
     return ".".join(labels), (jumped if jumped is not None else off)

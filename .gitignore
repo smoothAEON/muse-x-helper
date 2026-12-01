@@ -1,2 +1,33 @@
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+credentials.json
+token.json
+
+# Local outputs
+*.log
+x-thread-media/
+workspace/instagram/media/
+workspace/instagram/muse-collection.json
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
