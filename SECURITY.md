@@ -19,7 +19,7 @@ It does not require or read X credentials, browser cookies, or API tokens. It do
 2. The helper constructs requests only to fixed service hosts. Status URLs are parsed against explicit host allowlists; post IDs and author handles are validated before being placed in request paths or query strings.
 3. The default transport uses the configured HTTPS proxy when available. Direct-network mode deliberately bypasses it and therefore requires two explicit opt-ins: `--direct-network` and `X_THREAD_ALLOW_DIRECT_NETWORK=1`.
 4. Responses are size-limited. Candidate expansion and nested quote traversal are bounded to reduce resource exhaustion from unexpectedly large remote pages.
-5. Photo downloads are opt-in, restricted to the X media host, capped at 20 files per run and 20 MiB per file.
+5. Photo downloads are opt-in, restricted to the X media host, capped at 20 files per run and 20 MiB per file during the response read. Only JPEG, PNG and WebP payload signatures are saved.
 
 ## Local data
 

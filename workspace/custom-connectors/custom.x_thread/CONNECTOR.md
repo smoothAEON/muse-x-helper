@@ -46,7 +46,7 @@ Single-post mode:
 python3 ~/workspace/custom-connectors/custom.x_thread/bin/x_thread.py "<url>" --mode post
 ```
 
-Photo download (opt-in; max 20 files per run, max 20 MiB per response):
+Photo download (opt-in; max 20 files per run, max 20 MiB per response; only JPEG, PNG and WebP payloads are saved):
 
 ```bash
 python3 ~/workspace/custom-connectors/custom.x_thread/bin/x_thread.py "<url>" --media
@@ -62,7 +62,7 @@ Debug logging is opt-in with `X_THREAD_DEBUG=1`. It writes diagnostics and a ren
 - Caps page candidate expansion at 100 IDs per page.
 - Caps nested quoted-post traversal at 100 unique IDs.
 - Caps the upward thread walk at 500 posts and the downward walk at 12 hops.
-- Caps optional media downloads at 20 files and 20 MiB per file.
+- Caps optional media downloads at 20 files and 20 MiB per file, enforced while reading; only JPEG, PNG and WebP payload signatures are saved.
 - Keeps requests serialized and does not implement timeline crawling or polling.
 
 ## Data and trust boundary

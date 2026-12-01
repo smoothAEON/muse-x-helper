@@ -1,6 +1,10 @@
+import contextlib
+import io
+import os
 import pathlib
 import sys
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BIN = ROOT / "workspace" / "custom-connectors" / "custom.x_thread" / "bin"
@@ -136,3 +140,113 @@ class DnsParserTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ResponseSizeLimitTests(unittest.TestCase):
+    class FakeResponse:
+        def __init__(self, body, content_length=None):
+            self.body = body
+            self.headers = {}
+            self.status = 200
+            self.will_close = False
+            self.read_called = False
+            self.content_length = content_length
+
+        def getheader(self, name):
+            return self.content_length if name.lower() == "content-length" else None
+
+        def read(self, size=-1):
+            self.read_called = True
+            return self.body if size < 0 else self.body[:size]
+
+    class FakeConnection:
+        def __init__(self, response):
+            self.response = response
+            self.closed = False
+
+        def request(self, method, path, headers=None):
+            self.request_args = (method, path, headers)
+
+        def getresponse(self):
+            return self.response
+
+        def close(self):
+            self.closed = True
+
+    def test_rejects_oversized_declared_content_before_read(self):
+        response = self.FakeResponse(b"x" * 20, content_length="20")
+        connection = self.FakeConnection(response)
+        client = x_thread.KeepAliveHTTPS("example.test", 1)
+        client.conn = connection
+        with self.assertRaises(x_thread.ResponseTooLarge):
+            client._get_once("/", {}, 8)
+        self.assertFalse(response.read_called)
+        self.assertTrue(connection.closed)
+
+    def test_rejects_oversized_body_without_content_length(self):
+        response = self.FakeResponse(b"x" * 20)
+        connection = self.FakeConnection(response)
+        client = x_thread.KeepAliveHTTPS("example.test", 1)
+        client.conn = connection
+        with self.assertRaises(x_thread.ResponseTooLarge):
+            client._get_once("/", {}, 8)
+        self.assertTrue(connection.closed)
+
+    def test_accepts_body_at_exact_limit(self):
+        response = self.FakeResponse(b"12345678", content_length="8")
+        connection = self.FakeConnection(response)
+        client = x_thread.KeepAliveHTTPS("example.test", 1)
+        client.conn = connection
+        status, _headers, body = client._get_once("/", {}, 8)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"12345678")
+
+
+class MediaPayloadTests(unittest.TestCase):
+    def test_accepts_supported_image_signatures(self):
+        self.assertTrue(x_thread.supported_photo_bytes(b"\xff\xd8\xff" + b"jpeg"))
+        self.assertTrue(x_thread.supported_photo_bytes(b"\x89PNG\r\n\x1a\n" + b"png"))
+        self.assertTrue(x_thread.supported_photo_bytes(b"RIFF" + b"1234" + b"WEBP" + b"data"))
+
+    def test_rejects_html_and_unknown_payloads(self):
+        self.assertFalse(x_thread.supported_photo_bytes(b"<html>not an image</html>"))
+        self.assertFalse(x_thread.supported_photo_bytes(b""))
+
+
+class CliPermissionTests(unittest.TestCase):
+    def test_direct_network_requires_environment_opt_in(self):
+        old_direct = x_thread.DIRECT_NETWORK
+        try:
+            with mock.patch.dict(os.environ, {"X_THREAD_ALLOW_DIRECT_NETWORK": ""}):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    result = x_thread.main(["123456789", "--mode", "post", "--direct-network"])
+            self.assertEqual(result, 4)
+            self.assertFalse(x_thread.DIRECT_NETWORK)
+            self.assertIn("bypasses the configured HTTPS proxy", stderr.getvalue())
+        finally:
+            x_thread.DIRECT_NETWORK = old_direct
+
+    def test_direct_permission_does_not_persist_between_main_calls(self):
+        old_direct = x_thread.DIRECT_NETWORK
+        old_media = x_thread.MEDIA_ENABLED
+        payload = {
+            "id_str": "123456789",
+            "user": {"screen_name": "test_user"},
+            "created_at": "now",
+            "text": "hello",
+        }
+        try:
+            with mock.patch.object(x_thread.SYND, "fetch", return_value=payload):
+                with mock.patch.dict(os.environ, {"X_THREAD_ALLOW_DIRECT_NETWORK": "1"}):
+                    with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(x_thread.main(["123456789", "--mode", "post", "--direct-network"]), 0)
+                    self.assertTrue(x_thread.DIRECT_NETWORK)
+                with mock.patch.dict(os.environ, {"X_THREAD_ALLOW_DIRECT_NETWORK": ""}):
+                    with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(x_thread.main(["123456789", "--mode", "post"]), 0)
+                    self.assertFalse(x_thread.DIRECT_NETWORK)
+                    self.assertFalse(x_thread.MEDIA_ENABLED)
+        finally:
+            x_thread.DIRECT_NETWORK = old_direct
+            x_thread.MEDIA_ENABLED = old_media

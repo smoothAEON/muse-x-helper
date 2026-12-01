@@ -236,16 +236,15 @@ class KeepAliveHTTPS:
                 pass
             self.conn = None
 
-    def get(self, path: str, headers: dict):
-        """GET path on this host. Return (status, headers, body bytes).
+    def get(self, path: str, headers: dict, max_bytes: int = MAX_RESPONSE_BYTES):
+        """GET path on this host with a response-size cap.
 
-        Same-host redirects are followed (up to 5), matching the old
-        urllib behaviour. Raises on transport failure after one retry
-        on a fresh connection, which also covers stale keep-alive
-        connections dropped by the server.
+        Same-host redirects are followed (up to 5). The cap is applied to
+        every response, including redirects, before the body is buffered
+        without limit.
         """
         for _hop in range(6):
-            status, resp_headers, body = self._get_once(path, headers)
+            status, resp_headers, body = self._get_once(path, headers, max_bytes)
             location = resp_headers.get("location") if resp_headers else None
             if status not in (301, 302, 303, 307, 308) or not location:
                 return status, resp_headers, body
@@ -257,7 +256,7 @@ class KeepAliveHTTPS:
                 path += "?" + lu.query
         return status, resp_headers, body
 
-    def _get_once(self, path: str, headers: dict):
+    def _get_once(self, path: str, headers: dict, max_bytes: int = MAX_RESPONSE_BYTES):
         for attempt in range(2):
             try:
                 if self.conn is None:
@@ -269,16 +268,16 @@ class KeepAliveHTTPS:
                     declared_length = int(content_length) if content_length else None
                 except ValueError:
                     declared_length = None
-                if declared_length is not None and declared_length > MAX_RESPONSE_BYTES:
+                if declared_length is not None and declared_length > max_bytes:
                     self.close()
                     raise ResponseTooLarge(
-                        f"{self.host}: response Content-Length exceeds {MAX_RESPONSE_BYTES} bytes"
+                        f"{self.host}: response Content-Length exceeds {max_bytes} bytes"
                     )
-                body = res.read(MAX_RESPONSE_BYTES + 1)
-                if len(body) > MAX_RESPONSE_BYTES:
+                body = res.read(max_bytes + 1)
+                if len(body) > max_bytes:
                     self.close()
                     raise ResponseTooLarge(
-                        f"{self.host}: response body exceeds {MAX_RESPONSE_BYTES} bytes"
+                        f"{self.host}: response body exceeds {max_bytes} bytes"
                     )
                 out = (res.status, res.headers, body)
                 if res.will_close:
@@ -845,6 +844,15 @@ def build(start_id: str) -> Thread:
     return t
 
 
+def supported_photo_bytes(data: bytes) -> bool:
+    """Return True only for supported static image signatures."""
+    if data.startswith(b"\xff\xd8\xff"):  # JPEG
+        return True
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):  # PNG
+        return True
+    return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+
+
 # --- media download (opt-in, --media) ----------------------------------------
 # Photos only: videos and animated GIFs never reach this code (photos_of
 # drops them). Downloads are the small variant; each JSON record also
@@ -891,6 +899,7 @@ def fetch_media(posts) -> list:
                     status, _h, body = MEDIA_CLIENT.get(
                         req,
                         headers={"user-agent": USER_AGENT, "accept": "image/*,*/*"},
+                        max_bytes=MEDIA_MAX_BYTES,
                     )
                 except Exception as e:
                     if DIRECT_NETWORK:
@@ -899,7 +908,9 @@ def fetch_media(posts) -> list:
                         )
                     failed += 1
                     continue
-                if status != 200 or not body or len(body) > MEDIA_MAX_BYTES:
+                if (status != 200 or not body
+                        or len(body) > MEDIA_MAX_BYTES
+                        or not supported_photo_bytes(body)):
                     failed += 1
                     continue
                 os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -1081,6 +1092,8 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     global DIRECT_NETWORK, MEDIA_ENABLED
+    DIRECT_NETWORK = False
+    MEDIA_ENABLED = False
     if args.direct_network:
         if os.environ.get("X_THREAD_ALLOW_DIRECT_NETWORK") != "1":
             print(
