@@ -2,7 +2,7 @@
 
 This fork is intentionally scoped to the X public-post reader.
 
-Removed from the fork:
+Removed from this fork:
 - Personal workspace operating instructions (`AGENTS.md`)
 - Instagram saved-collection media scraper and its agent skill
 - Mail-watcher polling script and Hook instructions
@@ -15,4 +15,4 @@ Removed from the fork:
 
 These removals do not change the X reader's intended capabilities. They remove unrelated functionality or personal/infrastructure material that is not necessary to use the X reader.
 
-The X reader, companion skill, MIT license, and original attribution are retained.
+The X reader, companion skill, MIT license, and upstream attribution are retained.

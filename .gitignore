@@ -5,7 +5,7 @@ __pycache__/
 .coverage
 htmlcov/
 
-# Local secrets and environment
+# Local secrets
 .env
 .env.*
 !.env.example
@@ -16,6 +16,6 @@ htmlcov/
 secrets/
 credentials/
 
-# Runtime output and downloaded media
+# Logs and downloaded media
 *.log
 workspace/x-thread-media/
