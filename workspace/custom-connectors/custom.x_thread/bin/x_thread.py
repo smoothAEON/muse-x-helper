@@ -50,13 +50,14 @@ USER_AGENT = (
 )
 CDN_HOST = "cdn.syndication.twimg.com"
 MAX_HOPS = 12
+MAX_THREAD_POSTS = 500
+MAX_CANDIDATES_PER_PAGE = 100
+MAX_QUOTED_POSTS = 100
+MAX_RESPONSE_BYTES = 25 * 1024 * 1024
 PAGE_ATTEMPTS = 4
 SYND_TIMEOUT = 10
 PAGE_TIMEOUT = 20
 
-STATUS_URL = re.compile(
-    r"https?://(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com/([^/]+)/status(?:es)?/(\d+)"
-)
 MIRROR_HOST = re.compile(r"^(?:api\.)?(?:fxtwitter|vxtwitter)\.com$")
 REST_ID_RE = re.compile(r'\\?"rest_id\\?":\\?"(\d{19})\\?"')
 CONVERSATION_RE = re.compile(r"conversationthread-(\d{19})")
@@ -83,28 +84,61 @@ def id_cmp_key(post_id: str):
     return (len(post_id), post_id)
 
 
-def status_target(url: str):
-    """Return (author, start_id) for direct, mirror and oembed URLs."""
-    m = STATUS_URL.search(url)
-    if m:
-        return m.group(1), m.group(2)
+def _status_parts(raw_url: str, allowed_hosts: set):
+    """Parse one allowlisted status URL without accepting embedded URLs."""
     try:
-        u = urlparse(url)
+        u = urlparse(raw_url.strip())
+        port = u.port
+    except (TypeError, ValueError):
+        return None
+    if u.scheme.lower() not in ("http", "https"):
+        return None
+    if u.username or u.password or (port is not None and port not in (80, 443)):
+        return None
+    host = (u.hostname or "").lower()
+    if host not in allowed_hosts:
+        return None
+    match = re.fullmatch(r"/([^/]+)/status(?:es)?/(\d+)/?", u.path)
+    if not match:
+        return None
+    author, post_id = match.groups()
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", author):
+        return None
+    if not re.fullmatch(r"\d{5,25}", post_id):
+        return None
+    return author, post_id
+
+
+def status_target(url: str):
+    """Return (author, start_id) for X, supported mirrors, or oEmbed URLs."""
+    value = url.strip()
+    if re.fullmatch(r"\d{5,25}", value):
+        return None, value
+
+    x_hosts = {
+        "x.com", "www.x.com", "mobile.x.com", "m.x.com",
+        "twitter.com", "www.twitter.com", "mobile.twitter.com", "m.twitter.com",
+    }
+    direct = _status_parts(value, x_hosts)
+    if direct:
+        return direct
+
+    try:
+        parsed = urlparse(value)
     except ValueError:
         return None
-    if u.hostname and MIRROR_HOST.match(u.hostname):
-        m = re.match(r"^/([^/]+)/status(?:es)?/(\d+)", u.path)
-        if m:
-            return m.group(1), m.group(2)
+
+    if parsed.scheme.lower() not in ("http", "https") or parsed.username or parsed.password:
         return None
-    if u.hostname == "publish.twitter.com":
-        inner = parse_qs(u.query).get("url", [None])[0]
+
+    mirror_host = (parsed.hostname or "").lower()
+    if MIRROR_HOST.fullmatch(mirror_host):
+        return _status_parts(value, {mirror_host})
+
+    if mirror_host == "publish.twitter.com":
+        inner = parse_qs(parsed.query).get("url", [None])[0]
         if inner:
-            m = STATUS_URL.search(inner)
-            if m:
-                return m.group(1), m.group(2)
-    if re.fullmatch(r"\d{5,25}", url.strip()):
-        return None, url.strip()
+            return _status_parts(inner, x_hosts)
     return None
 
 # --- transport ---------------------------------------------------------------
@@ -149,6 +183,10 @@ def _directnet():
             _dn = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(_dn)
     return _dn
+
+
+class ResponseTooLarge(RuntimeError):
+    """Raised when a remote response exceeds the configured safety limit."""
 
 
 class KeepAliveHTTPS:
@@ -226,11 +264,29 @@ class KeepAliveHTTPS:
                     self._open()
                 self.conn.request("GET", path, headers=headers)
                 res = self.conn.getresponse()
-                body = res.read()
+                content_length = res.getheader("Content-Length")
+                try:
+                    declared_length = int(content_length) if content_length else None
+                except ValueError:
+                    declared_length = None
+                if declared_length is not None and declared_length > MAX_RESPONSE_BYTES:
+                    self.close()
+                    raise ResponseTooLarge(
+                        f"{self.host}: response Content-Length exceeds {MAX_RESPONSE_BYTES} bytes"
+                    )
+                body = res.read(MAX_RESPONSE_BYTES + 1)
+                if len(body) > MAX_RESPONSE_BYTES:
+                    self.close()
+                    raise ResponseTooLarge(
+                        f"{self.host}: response body exceeds {MAX_RESPONSE_BYTES} bytes"
+                    )
                 out = (res.status, res.headers, body)
                 if res.will_close:
                     self.close()
                 return out
+            except ResponseTooLarge:
+                self.close()
+                raise
             except Exception:
                 self.close()
                 if attempt == 1:
@@ -253,6 +309,8 @@ class Syndication:
     def fetch(self, post_id: str):
         """Return the tweet JSON dict, {'__status': ...} for HTTP errors,
         or None for transport/parse failures."""
+        if not isinstance(post_id, str) or not re.fullmatch(r"d{5,25}", post_id):
+            return {"__status": "invalid_id"}
         path = f"/tweet-result?id={post_id}&lang=en&token=0"
         try:
             status, _headers, body = SYND_CLIENT.get(
@@ -288,6 +346,10 @@ SYND = Syndication()
 
 def fetch_page(post_id: str, author: str) -> str:
     """Fetch the unauthenticated x.com status page HTML, or '' on failure."""
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", author or ""):
+        return ""
+    if not re.fullmatch(r"d{5,25}", post_id or ""):
+        return ""
     path = f"/{author}/status/{post_id}"
     try:
         status, headers, body = PAGE_CLIENT.get(
@@ -590,6 +652,7 @@ class Thread:
         self.start_page_ok = True
         self.uncompleted_longform = 0
         self.media_notes = []
+        self.quoted_truncated = False
 
 
 def adopt(t: Thread, post: dict, known: set) -> bool:
@@ -637,7 +700,7 @@ def build(start_id: str) -> Thread:
 
     # Feature 1, up: walk to the root.
     cur = start_id
-    while cur and cur not in known and len(t.posts) < 500:
+    while cur and cur not in known and len(t.posts) < MAX_THREAD_POSTS:
         known.add(cur)
         j = SYND.fetch(cur)
         if not j or "__status" in j:
@@ -674,7 +737,7 @@ def build(start_id: str) -> Thread:
         cands = []
         for attempt in range(PAGE_ATTEMPTS):
             html = load_page(newest, t.posts[0]["author"])
-            cands = candidates_in(html, known, newest)
+            cands = candidates_in(html, known, newest)[:MAX_CANDIDATES_PER_PAGE]
             if cands:
                 break
             dlog(f"thin page for {newest} len={len(html)} attempt={attempt}")
@@ -689,7 +752,7 @@ def build(start_id: str) -> Thread:
 
     # Feature 2: replies visible on the start page.
     if start_html:
-        extra = candidates_in(start_html, known, "0")
+        extra = candidates_in(start_html, known, "0")[:MAX_CANDIDATES_PER_PAGE]
         if extra:
             probe(t, extra, known)
 
@@ -730,9 +793,11 @@ def build(start_id: str) -> Thread:
         for q in p["quotes"]:
             info[q["id"]] = {"q": q, "quote_of": p["id"]}
     order = list(info.keys())
+    if len(order) > MAX_QUOTED_POSTS:
+        t.quoted_truncated = True
     done = set()
     i = 0
-    while i < len(order):
+    while i < len(order) and i < MAX_QUOTED_POSTS:
         qid = order[i]
         i += 1
         if qid in done:
@@ -766,8 +831,10 @@ def build(start_id: str) -> Thread:
                         "quote_of": qid,
                     }
                     order.append(nid)
+                    if len(order) > MAX_QUOTED_POSTS:
+                        t.quoted_truncated = True
     dlog(f"quoted walk: {len(info)} unique, {len(done)} refetched")
-    for qid in order:
+    for qid in order[:MAX_QUOTED_POSTS]:
         if qid in post_ids or any(c["id"] == qid for c in t.quoted):
             continue
         entry = info.get(qid)
@@ -918,6 +985,11 @@ def render(t: Thread) -> str:
             "the reply list shows only what the public page exposes without a "
             "login, so its count is a floor, not a total."
         )
+    if t.quoted_truncated:
+        notes.append(
+            f"quoted-post traversal reached the safety limit of {MAX_QUOTED_POSTS}; "
+            "additional nested quotes may be missing."
+        )
     notes += t.media_notes
     if notes:
         lines += ["", "[x-thread] notes:"]
@@ -981,6 +1053,7 @@ def to_json(t: Thread) -> dict:
             "tco_remaining": len(re.findall(r"https://t\.co/\w+", render(t))),
             "start_page_ok": t.start_page_ok,
             "uncompleted_longform": t.uncompleted_longform,
+            "quoted_limit_reached": t.quoted_truncated,
         },
     }
 
@@ -998,7 +1071,7 @@ def main(argv=None) -> int:
     ap.add_argument(
         "--direct-network",
         action="store_true",
-        help="connect directly to the origin, ignoring any forward proxy in the environment. Names are resolved from a local zone file or DNS-over-HTTPS. Fail-closed: a direct failure exits with code 4 and never falls back to the proxy.",
+        help="BYPASS the configured HTTPS proxy and connect directly. Requires X_THREAD_ALLOW_DIRECT_NETWORK=1 as a second explicit opt-in. Prefer the default proxy route.",
     )
     ap.add_argument(
         "--media",
@@ -1009,6 +1082,19 @@ def main(argv=None) -> int:
 
     global DIRECT_NETWORK, MEDIA_ENABLED
     if args.direct_network:
+        if os.environ.get("X_THREAD_ALLOW_DIRECT_NETWORK") != "1":
+            print(
+                "error: --direct-network bypasses the configured HTTPS proxy. "
+                "To enable deliberately, set X_THREAD_ALLOW_DIRECT_NETWORK=1 "
+                "and pass --direct-network.",
+                file=sys.stderr,
+            )
+            return 4
+        print(
+            "WARNING: direct-network mode bypasses the configured HTTPS proxy "
+            "and its egress controls.",
+            file=sys.stderr,
+        )
         DIRECT_NETWORK = True
     if args.media:
         MEDIA_ENABLED = True

@@ -1,13 +1,22 @@
-# Pending Box （保留箱） Format and Procedure
+# Pending Box (optional local workflow)
 
-The resident core — write an 引っかかり in on the spot; resolution means deletion — lives in AGENTS.md. This skill carries the format and handling detail, consulted when writing to or showing the box.
+This skill describes an optional local pending-items file. It does not install a hook, poll chats, or access external services.
 
-- Keep exactly one canonical file: `~/workspace/your_files/保留箱.md` (in the Library, at nyanshiba's request). `~/workspace/goals/pending-box/files/保留箱.md` is a SYMLINK to it — never write a second real copy there.
+Use it only after the operator chooses to use a pending-items workflow and confirms the canonical file path.
 
-- Format each section as a TABLE, one row per entry, with columns 状態 ｜ 種別 ｜ 開始 ｜ スコープ ｜ 項目. 状態 (continuation status/reason) gathers at the left/front for direct checkability (his preference, 2026-11-17). Add new entries as rows in the matching section's table. 項目 holds the entry's own statement, verbatim.
+## File and format
 
-- Keep progress notes on a genuinely still-open entry brief, and put them in the 状態 column only. No parenthetical annotation chains inside 項目 — the box is a pending tray, not an archive.
+- Use one canonical file, by default `~/workspace/your_files/保留箱.md`. Change this path to match the operator's workspace before use.
+- Keep each section as a table with columns: 状態 ｜ 種別 ｜ 開始 ｜ スコープ ｜ 項目.
+- Add one row per item. Keep the item statement concise and preserve wording when the operator asks for verbatim capture.
+- Do not create duplicate copies or symlinks unless the operator explicitly configures them.
 
-- Before concluding an entry has vanished, check its home room with `chat.list` `include_archived: true`. Archived rooms are invisible in the default view, and an entry properly deleted by another room's Muse looks exactly like data loss from an active-only view.
+## Handling
 
-- On his 「保留箱見せて」 in any chat, show all open entries. The box is not a nagging mechanism: no deadlines, no pushing entries at him unprompted.
+- Record new items only when the operator asks for capture or has explicitly enabled an automatic capture convention.
+- Keep progress notes brief and separate from the item statement.
+- When an item is resolved, confirm whether it should be deleted or archived; do not assume deletion is desired.
+- Do not create deadlines, reminders, or proactive follow-ups unless requested.
+- Search archived conversations only when the operator asks for cross-conversation reconciliation and the relevant chat tools are available.
+
+This is a reusable workflow template. Original file paths, room conventions and personal preferences should not be assumed to apply to another installation.
