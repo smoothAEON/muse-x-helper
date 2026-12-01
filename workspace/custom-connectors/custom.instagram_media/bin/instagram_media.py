@@ -32,7 +32,7 @@ import os
 import re
 import sys
 import time
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
 
 import requests
 from PIL import Image
@@ -42,6 +42,12 @@ COLLECTION = os.path.join(HOME, "workspace/instagram/muse-collection.json")
 MEDIA_ROOT = os.path.join(HOME, "workspace/instagram/media")
 MANIFEST = os.path.join(MEDIA_ROOT, "manifest.json")
 SMALL_EDGE = 640
+MAX_RESPONSE_BYTES = 25 * 1024 * 1024
+MAX_IMAGE_PIXELS = 30_000_000
+SHORTCODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+ALLOWED_HOST_SUFFIXES = (".instagram.com", ".cdninstagram.com", ".fbcdn.net")
+ALLOWED_EXACT_HOSTS = {"instagram.com", "cdninstagram.com", "fbcdn.net"}
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 UA = "Mozilla/5.0"
 HEADERS = {"User-Agent": UA, "Accept-Language": "en-US"}
 
@@ -80,19 +86,94 @@ def save_manifest(manifest):
     os.replace(tmp, MANIFEST)
 
 
+def allowed_fetch_url(url):
+    """Allow only HTTPS Instagram pages and their media CDN hosts."""
+    if not isinstance(url, str):
+        return False
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except (TypeError, ValueError):
+        return False
+    host = (parsed.hostname or "").lower()
+    host_allowed = (
+        host in ALLOWED_EXACT_HOSTS
+        or host.endswith(ALLOWED_HOST_SUFFIXES)
+    )
+    return (
+        parsed.scheme.lower() == "https"
+        and host_allowed
+        and port in (None, 443)
+        and parsed.username is None
+        and parsed.password is None
+    )
+
+
+def validate_shortcode(shortcode):
+    """Reject path separators and unexpected characters before local writes."""
+    if not isinstance(shortcode, str) or not SHORTCODE_RE.fullmatch(shortcode):
+        raise ValueError(
+            "invalid Instagram shortcode; expected 1-64 letters, digits, '_' or '-'"
+        )
+    return shortcode
+
+
 def get(session, url, *, binary=False):
-    """One GET with a single retry on transient network errors only."""
+    """Fetch an allowlisted HTTPS URL with bounded bodies and checked redirects."""
     last_exc = None
-    for attempt in range(2):
+    for _attempt in range(2):
+        current = url
         try:
-            resp = session.get(url, headers=HEADERS, timeout=25)
+            for _hop in range(5):
+                if not allowed_fetch_url(current):
+                    raise ValueError("refusing non-allowlisted Instagram/media URL")
+                response = session.get(
+                    current,
+                    headers=HEADERS,
+                    timeout=25,
+                    allow_redirects=False,
+                    stream=True,
+                )
+                redirect_to = None
+                try:
+                    if response.status_code in (301, 302, 303, 307, 308):
+                        location = response.headers.get("Location")
+                        if not location:
+                            raise requests.RequestException(
+                                "redirect had no Location header"
+                            )
+                        redirect_to = urljoin(current, location)
+                    elif response.status_code in (429, 403):
+                        raise RateLimited(response.status_code, current)
+                    else:
+                        response.raise_for_status()
+                        content_length = response.headers.get("Content-Length")
+                        if content_length:
+                            try:
+                                declared = int(content_length)
+                            except ValueError:
+                                declared = None
+                            if declared is not None and declared > MAX_RESPONSE_BYTES:
+                                raise ValueError("Instagram/media response exceeds size limit")
+                        chunks = bytearray()
+                        for chunk in response.iter_content(chunk_size=64 * 1024):
+                            if not chunk:
+                                continue
+                            if len(chunks) + len(chunk) > MAX_RESPONSE_BYTES:
+                                raise ValueError("Instagram/media response exceeds size limit")
+                            chunks.extend(chunk)
+                        body = bytes(chunks)
+                finally:
+                    response.close()
+                if redirect_to is not None:
+                    current = redirect_to
+                    continue
+                return body if binary else body.decode("utf-8", "replace")
+            raise requests.RequestException("too many redirects")
+        except (RateLimited, ValueError):
+            raise
         except requests.RequestException as exc:
             last_exc = exc
-            continue
-        if resp.status_code in (429, 403):
-            raise RateLimited(resp.status_code, url)
-        resp.raise_for_status()
-        return resp.content if binary else resp.text
     raise last_exc
 
 
@@ -150,6 +231,8 @@ def parse_children(page):
 
 def save_small(data, dest):
     img = Image.open(io.BytesIO(data))
+    if img.width * img.height > MAX_IMAGE_PIXELS:
+        raise ValueError("image exceeds the configured pixel limit")
     img = img.convert("RGB")
     if max(img.size) > SMALL_EDGE:
         img.thumbnail((SMALL_EDGE, SMALL_EDGE), Image.LANCZOS)
@@ -159,9 +242,18 @@ def save_small(data, dest):
 
 def fetch_post(session, shortcode, *, want_children, expected_children=None):
     """Fetch one post. Returns (files, note). Raises RateLimited."""
-    out_dir = os.path.join(MEDIA_ROOT, shortcode)
+    validate_shortcode(shortcode)
+    media_root = os.path.realpath(MEDIA_ROOT)
+    os.makedirs(media_root, exist_ok=True)
+    out_dir = os.path.join(media_root, shortcode)
+    if os.path.islink(out_dir):
+        raise ValueError("refusing a symlink as an Instagram media directory")
     os.makedirs(out_dir, exist_ok=True)
+    if os.path.commonpath((media_root, os.path.realpath(out_dir))) != media_root:
+        raise ValueError("Instagram media path escaped its configured directory")
     rep = os.path.join(out_dir, "1-small.jpg")
+    if os.path.islink(rep):
+        raise ValueError("refusing a symlink as an Instagram image file")
     if not want_children and os.path.exists(rep) and os.path.getsize(rep) > 0:
         return ([{"index": 1, "file": rep, "skipped": True}], "already saved")
     page = get(session, f"https://www.instagram.com/p/{shortcode}/embed/captioned/")
@@ -177,6 +269,8 @@ def fetch_post(session, shortcode, *, want_children, expected_children=None):
             return ([], "no image found in embed page or post page")
         url = html_mod.unescape(m.group(1))
         dest = os.path.join(out_dir, "1-small.jpg")
+        if os.path.islink(dest):
+            raise ValueError("refusing a symlink as an Instagram image file")
         if not (os.path.exists(dest) and os.path.getsize(dest) > 0):
             data = get(session, url, binary=True)
             save_small(data, dest)
@@ -186,6 +280,8 @@ def fetch_post(session, shortcode, *, want_children, expected_children=None):
     files = []
     for i, child in enumerate(targets, start=1):
         dest = os.path.join(out_dir, f"{i}-small.jpg")
+        if os.path.islink(dest):
+            raise ValueError("refusing a symlink as an Instagram image file")
         if os.path.exists(dest) and os.path.getsize(dest) > 0:
             files.append({"index": i, "file": dest, "skipped": True,
                           "is_video": child["is_video"]})

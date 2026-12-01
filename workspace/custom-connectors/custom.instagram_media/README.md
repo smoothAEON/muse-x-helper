@@ -1,44 +1,44 @@
 # Instagram Collection Media
 
-An optional helper that downloads small image copies from posts in a selected Instagram saved collection.
+This optional helper downloads small image copies from posts in a selected Instagram saved collection. It is independent of the X Thread connector.
 
 ## Components and data flow
 
-The workflow has two separate stages:
+1. The metadata step invokes the locally installed instagram-cli saved-posts command. It reads the specified collection through the connected Instagram account.
+2. fetch_collection.py writes local metadata to ~/workspace/instagram/muse-collection.json.
+3. instagram_media.py fetches public embed pages and image URLs without login cookies.
+4. Small JPEG copies and a manifest are written under ~/workspace/instagram/media/.
 
-1. **Collection metadata:** `fetch_collection.py` invokes the locally installed `instagram-cli saved-posts` command. This uses the connected Instagram account to read the specified account and collection. The account and collection IDs are supplied as arguments and are not stored in this repository.
-2. **Image retrieval:** `instagram_media.py` reads the local metadata file and requests public Instagram embed pages and their image URLs. This stage does not require login cookies or an API key.
+The metadata file can contain post IDs, permalinks, usernames and captions. Keep it local and do not commit it.
 
-The metadata file can contain saved-post IDs, permalinks, usernames and captions. Keep it local and do not commit it.
+## Install dependencies
 
-## Dependencies
+From the repository root:
 
-The image helper uses the third-party Python packages `requests` and `Pillow`. Install them in an isolated environment before running the script. The X Thread helper does not depend on these packages.
+~~~bash
+python -m pip install -r requirements-instagram.txt
+~~~
 
-## Usage
+The X Thread helper does not require these packages. The separate instagram-cli executable is not included in this repository and must be installed and trusted independently.
 
-```bash
-# Stage 1: refresh metadata from a selected saved collection
+## Commands
+
+~~~bash
 python3 bin/fetch_collection.py --account-id <id> --collection-id <id>
-
-# Stage 2: download one representative image per post
 python3 bin/instagram_media.py tops
-
-# Download every carousel child for selected posts
 python3 bin/instagram_media.py children <shortcode> [more...]
-
-# Fetch one post
 python3 bin/instagram_media.py one <permalink-or-shortcode> [--children]
-```
+~~~
 
-The metadata output defaults to `~/workspace/instagram/muse-collection.json`. Images and the manifest are stored under `~/workspace/instagram/media/`. Images are downscaled to a 640-pixel long edge. Existing files are reused.
+The tops workflow fetches one representative image per collection item. The children command fetches all carousel images for explicitly supplied shortcodes. Images are downscaled to a 640-pixel long edge. Reels are represented by poster images; video is not downloaded.
 
-## Operational and policy limits
+## Security and operational limits
 
-- Run only when the operator specifically requests a collection refresh or image fetch. Do not install a scheduled poller for this helper.
-- Instagram's terms and automated-access controls may restrict or prohibit automated collection. Use only where permitted.
-- Stop immediately on HTTP 403 or 429. Do not rotate addresses, evade restrictions or retry in a loop.
-- The route depends on undocumented embed-page structure and may stop working without notice.
-- Do not publish, share or redistribute downloaded images unless the rights and platform terms permit it.
-
-See [CONNECTOR.md](CONNECTOR.md) for runtime details.
+- Shortcodes are validated before use in filesystem paths. Symlinked post directories and output files are rejected.
+- Requests must use HTTPS and an allowlisted Instagram or media-CDN hostname. Redirects are not followed automatically; each target is validated before another request is made.
+- Each response is streamed and capped at 25 MiB. Images larger than 30 million pixels are rejected before resizing.
+- The image-fetch stage uses no login cookies or browser profile. The metadata step separately uses the locally installed, logged-in instagram-cli.
+- Automated collection may be restricted or prohibited by Instagram's current terms. Check those terms and applicable law before use. This code does not claim that the workflow is officially supported.
+- Stop on HTTP 403 or 429. Do not rotate addresses, evade restrictions or retry in a loop.
+- This helper depends on undocumented Instagram page structure and can break without notice.
+- Keep collection metadata, manifests and downloaded images private. Do not publish or redistribute downloaded images unless rights and platform terms permit it.

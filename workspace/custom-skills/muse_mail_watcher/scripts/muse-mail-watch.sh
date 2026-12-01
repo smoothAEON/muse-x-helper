@@ -19,7 +19,14 @@ set -euo pipefail
 source "$HATCH_HOOK_RUNTIME"
 
 # --- Variable 1: watched senders (edit this one line) ----------------------
-WATCH_FROM_ADDRESSES=("watched-sender@muse.ai")
+WATCH_FROM_ADDRESSES=()
+
+# Fail closed before expanding an empty array under "set -u".
+if [[ ${#WATCH_FROM_ADDRESSES[@]} -eq 0 ]]; then
+  log "watcher disabled: WATCH_FROM_ADDRESSES is empty" '{}'
+  silent "watcher disabled until an explicit sender allowlist is configured" '{}'
+  exit 0
+fi
 export WATCH_FROM_CSV="$(IFS=,; echo "${WATCH_FROM_ADDRESSES[*]}")"
 
 TMPD="$(mktemp -d)"
@@ -54,7 +61,7 @@ def sender_of(m):
         hf = hf.split("<", 1)[1].split(">", 1)[0]
     return hf
 inbound = [m for m in raw.get("data", [])
-           if m.get("direction") == "INBOUND" and (not watch or sender_of(m) in watch)]
+           if m.get("direction") == "INBOUND" and sender_of(m) in watch]
 inbound.sort(key=lambda m: m.get("created_at") or 0)
 current_ids = [m["id"] for m in inbound]
 if not state.get("seeded"):

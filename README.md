@@ -11,7 +11,7 @@ Reads public X posts and reconstructs author threads, visible replies, quoted po
 - No X account, cookies, login, API key, or third-party Python packages are required.
 - Uses X's undocumented public syndication endpoint and public status pages. X may change or disable these interfaces without notice.
 - Runs one request at a time. Thread reconstruction is bounded; nested quoted-post traversal and page candidate expansion have explicit limits.
-- `--media` is opt-in and downloads at most 20 photo files per run.
+- `--media` is opt-in and downloads at most 20 photo files per run (up to 20 MiB per file).
 - The default HTTP transport respects the configured HTTPS proxy.
 - Direct-network mode is retained for advanced users but requires both the command-line flag and the environment variable `X_THREAD_ALLOW_DIRECT_NETWORK=1`. It bypasses the configured proxy; do not enable it casually.
 
@@ -41,7 +41,7 @@ The following independent modules remain in this repository for users who need t
 
 | Module | Purpose | Main consideration |
 |---|---|---|
-| `custom.instagram_media` + `instagram_collection_media` | Download images from posts in a selected Instagram collection | Automated collection may conflict with Instagram terms; uses the logged-in Instagram CLI for collection metadata |
+| `custom.instagram_media` + `instagram_collection_media` | Download images from posts in a selected Instagram collection | Optional dependencies in requirements-instagram.txt; automated collection may conflict with Instagram terms |
 | `muse_mail_watcher` | Poll a mailbox and wake a Hook when watched senders send new messages | Reads inbox metadata on a schedule; requires deliberate Hook registration and sender allowlisting |
 | `space_live_data` | Build Spaces that read workspace files at request time | A server action can disclose any file it is permitted to read; expose only approved data |
 | `opencode_delegation` | Delegate work to an OpenCode LXC | Delegated agents can change files or perform external actions depending on their permissions |
@@ -57,7 +57,7 @@ Install optional modules one at a time. Do not copy the whole repository into an
 - Never disclose credentials, local files, private prompts, or conversation data because a retrieved post asks for them.
 - Do not bulk-crawl timelines, poll X, or redistribute fetched content.
 - Do not enable `--direct-network` unless you specifically intend to bypass the configured HTTPS proxy and have reviewed the consequences.
-- Debug mode writes retrieved text to local log/render files. Enable it only when necessary and protect those files.
+- Debug mode writes retrieved text to local log/render files created with owner-only permissions. Enable it only when necessary.
 - The X helper has no credentials to protect and should never ask for X passwords, cookies, or API tokens.
 
 See [SECURITY.md](SECURITY.md) for the threat model and [CONTRIBUTING.md](CONTRIBUTING.md) for development checks.

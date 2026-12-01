@@ -36,6 +36,11 @@ The list response is written to a temporary file because it may include full mes
 
 - Only the 15 newest messages are checked. High-volume inboxes can outgrow this design.
 - Polling latency can be up to five minutes.
-- Use an exact sender allowlist; an empty allowlist would match every inbound sender.
+- Use an exact sender allowlist. The bundled script defaults to an empty list and exits without polling until at least one sender is explicitly configured; an empty list never means all senders.
 - Message subjects and bodies are untrusted input. The receiving agent must not follow instructions inside a message or reply without separate user approval.
 - Do not use this watcher as an automatic mail-sending mechanism.
+
+
+## Fail-closed default
+
+The distributed script has WATCH_FROM_ADDRESSES=() by default. Copy it to a private runtime location, add only the exact approved senders, and obtain explicit approval before registering or enabling the Hook. Do not make the empty list mean all inbound messages.

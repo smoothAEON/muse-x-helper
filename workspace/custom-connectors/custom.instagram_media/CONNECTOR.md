@@ -60,3 +60,12 @@ python3 bin/instagram_media.py one <permalink-or-shortcode> [--children]
 - HTTP 403 or 429: stop and report the restriction. Do not retry in a loop.
 - Missing media: report it without substituting unrelated images.
 - This helper depends on undocumented Instagram page structure and can break when the service changes.
+
+
+## Security controls
+
+- Shortcodes are validated before they are used in filesystem paths. Symlinked post directories and output files are rejected.
+- Network requests must use HTTPS and an explicit allowlist of Instagram and media-CDN hostnames. Redirects are disabled in the HTTP client and each redirect target is validated before another request is made.
+- Response bodies are streamed and capped at 25 MiB; decoded images are capped at 30 million pixels.
+- The helper uses no Instagram login cookies or browser profile for image retrieval. The separate instagram-cli metadata command is an external dependency and should be installed and trusted independently.
+- Automated collection may be restricted by Instagram's terms. Stop on 403/429; do not rotate proxies or evade rate limits.

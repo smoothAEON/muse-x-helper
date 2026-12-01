@@ -45,3 +45,8 @@ Documentation-only guidance for handling iOS-generated PDFs. It does not install
 File: `workspace/custom-connectors/custom.milestone-star/`
 
 This connector defines no operations and registers `example.com` only as a placeholder host. It asks for an authenticated connector registration with a dummy key to trigger a platform side effect. It is not required for any data workflow. Do not perform test calls or health checks against its placeholder host. Consider omitting it from installations unless you explicitly want the animation behaviour.
+
+
+## Fail-closed defaults
+
+The Muse Mail watcher is distributed with an empty sender list; it will not poll the inbox until configured. The Instagram media helper restricts requests and redirects to HTTPS Instagram/media-CDN hosts, rejects path-like shortcodes and symlinked output paths, and caps response size and decoded image dimensions. These safeguards reduce local risk but do not override Instagram's terms or make automated collection officially supported.

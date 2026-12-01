@@ -66,13 +66,32 @@ TEXT_RE = re.compile(r'"text":"((?:[^"\\]|\\.)*)"')
 EXPANDED_RE = re.compile(r'"expanded_url":"((?:[^"\\]|\\.)*)"[^{}]{0,240}?"url":"((?:[^"\\]|\\.)*)"')
 
 
+def append_private_text(path: str, content: str) -> None:
+    """Append diagnostics without following a symlink and keep files owner-only."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write(content)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
 def dlog(line: str) -> None:
     if os.environ.get("X_THREAD_DEBUG") != "1":
         return
     path = os.environ.get("X_THREAD_LOG", "/tmp/x-thread.log")
     try:
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {line}\n")
+        append_private_text(
+            path, f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {line}\n"
+        )
     except OSError:
         pass
 
@@ -400,7 +419,19 @@ def photos_of(j) -> list:
         if not isinstance(m, dict) or m.get("type") != "photo":
             continue
         url = m.get("media_url_https")
-        if not url:
+        if not isinstance(url, str):
+            continue
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            continue
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != "pbs.twimg.com"
+            or parsed.username
+            or parsed.password
+            or parsed.port not in (None, 443)
+        ):
             continue
         info = m.get("original_info") or {}
         out.append(
@@ -1201,8 +1232,9 @@ def main(argv=None) -> int:
         if os.environ.get("X_THREAD_DEBUG") == "1":
             path = os.environ.get("X_THREAD_RENDER", "/tmp/x-thread-render.txt")
             try:
-                with open(path, "a", encoding="utf-8") as fh:
-                    fh.write(f"\n########## start={start_id} ##########\n{digest}\n")
+                append_private_text(
+                    path, f"\n########## start={start_id} ##########\n{digest}\n"
+                )
             except OSError:
                 pass
     return 0

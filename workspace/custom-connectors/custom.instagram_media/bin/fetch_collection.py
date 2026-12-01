@@ -42,7 +42,11 @@ def main():
                "--collection-id", args.collection_id]
         if cursor:
             cmd += ["--after", cursor]
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            print("FAILED page", pages, "instagram-cli timed out", file=sys.stderr)
+            sys.exit(1)
         if r.returncode != 0:
             print("FAILED page", pages, r.stdout[:300], r.stderr[:300])
             sys.exit(1)

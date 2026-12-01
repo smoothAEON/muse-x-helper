@@ -19,13 +19,13 @@ It does not require or read X credentials, browser cookies, or API tokens. It do
 2. The helper constructs requests only to fixed service hosts. Status URLs are parsed against explicit host allowlists; post IDs and author handles are validated before being placed in request paths or query strings.
 3. The default transport uses the configured HTTPS proxy when available. Direct-network mode deliberately bypasses it and therefore requires two explicit opt-ins: `--direct-network` and `X_THREAD_ALLOW_DIRECT_NETWORK=1`.
 4. Responses are size-limited. Candidate expansion and nested quote traversal are bounded to reduce resource exhaustion from unexpectedly large remote pages.
-5. Photo downloads are opt-in, restricted to the X media host, capped at 20 files per run and 20 MiB per file during the response read. Only JPEG, PNG and WebP payload signatures are saved.
+5. Photo downloads are opt-in, restricted to HTTPS pbs.twimg.com URLs, capped at 20 files per run and 20 MiB per file during the response read. Only JPEG, PNG and WebP payload signatures are saved.
 
 ## Local data
 
 - Normal output is written to stdout.
 - `--media` writes image files under `~/workspace/x-thread-media/`.
-- `X_THREAD_DEBUG=1` writes diagnostics and rendered post text to local files. Those files may contain third-party post content. Keep them private and remove them when no longer needed.
+- `X_THREAD_DEBUG=1` writes diagnostics and rendered post text to local files. Those files may contain third-party post content and are created with owner-only permissions (0600) without following a final-component symlink. Keep them private and remove them when no longer needed.
 - Do not put API keys, cookies, passwords or private user data into this repository.
 
 ## Operational guidance

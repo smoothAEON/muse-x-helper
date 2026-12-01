@@ -113,6 +113,8 @@ class RemoteInputValidationTests(unittest.TestCase):
         payload = {
             "mediaDetails": [
                 {"type": "photo", "media_url_https": "https://pbs.twimg.com/media/a.jpg"},
+                {"type": "photo", "media_url_https": "http://pbs.twimg.com/media/insecure.jpg"},
+                {"type": "photo", "media_url_https": "https://evil.example/media/external.jpg"},
                 {"type": "video", "media_url_https": "https://pbs.twimg.com/media/b.mp4"},
             ]
         }
@@ -276,5 +278,32 @@ class CliPermissionTests(unittest.TestCase):
         finally:
             x_thread.DIRECT_NETWORK = old_direct
             x_thread.MEDIA_ENABLED = old_media
+class DebugFileTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX file mode assertion")
+    def test_debug_file_is_owner_only(self):
+        import tempfile
+        import stat
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "private.log"
+            old = os.environ.get("X_THREAD_DEBUG")
+            old_path = os.environ.get("X_THREAD_LOG")
+            try:
+                os.environ["X_THREAD_DEBUG"] = "1"
+                os.environ["X_THREAD_LOG"] = str(path)
+                x_thread.dlog("private content")
+            finally:
+                if old is None:
+                    os.environ.pop("X_THREAD_DEBUG", None)
+                else:
+                    os.environ["X_THREAD_DEBUG"] = old
+                if old_path is None:
+                    os.environ.pop("X_THREAD_LOG", None)
+                else:
+                    os.environ["X_THREAD_LOG"] = old_path
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertIn("private content", path.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()
