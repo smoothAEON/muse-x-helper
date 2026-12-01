@@ -17,7 +17,7 @@ python -m unittest discover -s tests -v
 python -m compileall -q workspace/custom-connectors/custom.x_thread/bin
 ```
 
-Tests must not require real X requests or personal accounts.
+Tests must not require real X or Instagram requests, personal accounts, or credentials. Optional integrations should be tested with mocked HTTP responses and must validate destination hosts, redirects, local paths and response sizes.
 
 ## Pull requests
 

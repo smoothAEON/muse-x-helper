@@ -10,6 +10,8 @@ Files:
 
 The helper reads a local collection metadata file and fetches images from Instagram's public embed pages. The metadata step invokes the installed, logged-in `instagram-cli`. The image step does not use cookies or upload images elsewhere, but automated collection may violate Instagram's terms and can be blocked. Use only for a small, user-requested collection; stop on 403/429 and do not evade restrictions.
 
+The helper validates shortcodes before creating local directories, restricts requests to Instagram pages and approved `cdninstagram.com` / `fbcdn.net` hosts, revalidates every redirect, and caps page responses at 5 MiB and image responses at 20 MiB. These controls reduce path traversal, server-side request forgery and resource-exhaustion risk; they do not make automated collection permissible under Instagram's terms.
+
 ## Muse Mail Watcher
 
 File: `workspace/custom-skills/muse_mail_watcher/`
