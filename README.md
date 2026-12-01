@@ -41,7 +41,7 @@ The following independent modules remain in this repository for users who need t
 
 | Module | Purpose | Main consideration |
 |---|---|---|
-| `custom.instagram_media` + `instagram_collection_media` | Download images from posts in a selected Instagram collection | Automated collection may conflict with Instagram terms; uses the logged-in Instagram CLI for collection metadata |
+| `custom.instagram_media` + `instagram_collection_media` | Download images from posts in a selected Instagram collection | Uses the logged-in Instagram CLI for collection metadata; image requests are host-allowlisted, redirect-checked and size-limited; automated collection may conflict with Instagram terms |
 | `muse_mail_watcher` | Poll a mailbox and wake a Hook when watched senders send new messages | Reads inbox metadata on a schedule; requires deliberate Hook registration and sender allowlisting |
 | `space_live_data` | Build Spaces that read workspace files at request time | A server action can disclose any file it is permitted to read; expose only approved data |
 | `opencode_delegation` | Delegate work to an OpenCode LXC | Delegated agents can change files or perform external actions depending on their permissions |
