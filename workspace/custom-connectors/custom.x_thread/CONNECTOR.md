@@ -62,7 +62,8 @@ Debug logging is opt-in with `X_THREAD_DEBUG=1`. It writes diagnostics and a ren
 - Caps page candidate expansion at 100 IDs per page.
 - Caps nested quoted-post traversal at 100 unique IDs.
 - Caps the upward thread walk at 500 posts and the downward walk at 12 hops.
-- Caps optional media downloads at 20 files and 20 MiB per file, enforced while reading; only JPEG, PNG and WebP payload signatures are saved.
+- Caps total syndication lookups at 1,000 per thread build, across parent, candidate and quote retrieval.
+- Caps optional media downloads at 20 files and 20 MiB per file, enforced while reading; only HTTPS URLs on `pbs.twimg.com` and JPEG, PNG or WebP payload signatures are accepted.
 - Keeps requests serialized and does not implement timeline crawling or polling.
 
 ## Data and trust boundary
