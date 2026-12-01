@@ -40,6 +40,7 @@ import os
 import re
 import sys
 import time
+import tempfile
 import urllib.request
 import urllib.error
 from urllib.parse import urlparse, parse_qs
@@ -50,6 +51,7 @@ USER_AGENT = (
 )
 CDN_HOST = "cdn.syndication.twimg.com"
 MAX_HOPS = 12
+MAX_QUOTED_POSTS = 100
 PAGE_ATTEMPTS = 4
 SYND_TIMEOUT = 10
 PAGE_TIMEOUT = 20
@@ -84,27 +86,41 @@ def id_cmp_key(post_id: str):
 
 
 def status_target(url: str):
-    """Return (author, start_id) for direct, mirror and oembed URLs."""
-    m = STATUS_URL.search(url)
-    if m:
-        return m.group(1), m.group(2)
+    """Return (author, post_id) only for a supported, explicitly allowed URL."""
+    value = url.strip()
+    if re.fullmatch(r"\d{5,25}", value):
+        return None, value
+
     try:
-        u = urlparse(url)
+        parsed = urlparse(value)
+        if parsed.scheme not in {"http", "https"}:
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        default_port = 443 if parsed.scheme == "https" else 80
+        if parsed.port not in (None, default_port):
+            return None
     except ValueError:
         return None
-    if u.hostname and MIRROR_HOST.match(u.hostname):
-        m = re.match(r"^/([^/]+)/status(?:es)?/(\d+)", u.path)
-        if m:
-            return m.group(1), m.group(2)
-        return None
-    if u.hostname == "publish.twitter.com":
-        inner = parse_qs(u.query).get("url", [None])[0]
-        if inner:
-            m = STATUS_URL.search(inner)
-            if m:
-                return m.group(1), m.group(2)
-    if re.fullmatch(r"\d{5,25}", url.strip()):
-        return None, url.strip()
+
+    host = (parsed.hostname or "").lower()
+    if host == "publish.twitter.com":
+        inner = parse_qs(parsed.query).get("url", [None])[0]
+        return status_target(inner) if inner else None
+
+    allowed_x_hosts = {
+        "x.com", "www.x.com", "mobile.x.com", "m.x.com",
+        "twitter.com", "www.twitter.com", "mobile.twitter.com", "m.twitter.com",
+    }
+    allowed_mirror_hosts = {
+        "fxtwitter.com", "api.fxtwitter.com",
+        "vxtwitter.com", "api.vxtwitter.com",
+    }
+    match = re.fullmatch(r"/([A-Za-z0-9_]+)/status(?:es)?/(\d+)/?", parsed.path)
+    if host in allowed_x_hosts and match:
+        return match.group(1), match.group(2)
+    if host in allowed_mirror_hosts and match:
+        return match.group(1), match.group(2)
     return None
 
 # --- transport ---------------------------------------------------------------
@@ -590,6 +606,7 @@ class Thread:
         self.start_page_ok = True
         self.uncompleted_longform = 0
         self.media_notes = []
+        self.quotes_truncated = False
 
 
 def adopt(t: Thread, post: dict, known: set) -> bool:
@@ -728,6 +745,11 @@ def build(start_id: str) -> Thread:
     info = {}
     for p in t.posts:
         for q in p["quotes"]:
+            if q["id"] in info:
+                continue
+            if len(info) >= MAX_QUOTED_POSTS:
+                t.quotes_truncated = True
+                continue
             info[q["id"]] = {"q": q, "quote_of": p["id"]}
     order = list(info.keys())
     done = set()
@@ -751,7 +773,9 @@ def build(start_id: str) -> Thread:
             qt = j.get("quoted_tweet") or {}
             if qt.get("id_str"):
                 nid = str(qt["id_str"])
-                if nid not in info:
+                if nid not in info and len(info) >= MAX_QUOTED_POSTS:
+                    t.quotes_truncated = True
+                elif nid not in info:
                     info[nid] = {
                         "q": {
                             "id": nid,
@@ -786,7 +810,19 @@ def build(start_id: str) -> Thread:
 
 
 def _media_path(post_id: str, index: int, url: str) -> str:
-    ext = os.path.splitext(urlparse(url).path)[1].lower()
+    """Build a deterministic path only for a trusted X media URL."""
+    parsed = urlparse(url)
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != "pbs.twimg.com"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port not in (None, 443)
+    ):
+        raise ValueError("refusing media URL outside https://pbs.twimg.com")
+    if not re.fullmatch(r"\d{1,25}", str(post_id)):
+        raise ValueError("invalid post id for media path")
+    ext = os.path.splitext(parsed.path)[1].lower()
     if ext not in (".jpg", ".jpeg", ".png", ".webp"):
         ext = ".jpg"
     return os.path.join(MEDIA_DIR, post_id, f"{index}-{MEDIA_VARIANT}{ext}")
@@ -803,10 +839,7 @@ def _media_line(f: dict) -> str:
 
 
 def fetch_media(posts) -> list:
-    """Download photos for an iterable of post/quoted dicts, setting
-    p["media_files"] on each that has any. Returns failure notes.
-    A transport failure in direct mode raises DirectError (exit 4);
-    HTTP errors and oversize bodies degrade to notes in both modes."""
+    """Download photos from the pinned X media host; never trust payload URLs."""
     notes = []
     failed = 0
     count = 0
@@ -817,7 +850,11 @@ def fetch_media(posts) -> list:
             if count >= MEDIA_MAX_FILES:
                 capped = True
                 break
-            path = _media_path(p["id"], i + 1, m["url"])
+            try:
+                path = _media_path(p["id"], i + 1, m["url"])
+            except (KeyError, TypeError, ValueError):
+                failed += 1
+                continue
             if not (os.path.isfile(path) and os.path.getsize(path) > 0):
                 req = urlparse(m["url"]).path + f"?name={MEDIA_VARIANT}"
                 try:
@@ -836,8 +873,25 @@ def fetch_media(posts) -> list:
                     failed += 1
                     continue
                 os.makedirs(os.path.dirname(path), exist_ok=True)
-                with open(path, "wb") as fh:
-                    fh.write(body)
+                tmp_path = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        prefix=".x-thread-",
+                        suffix=".part",
+                        dir=os.path.dirname(path),
+                        delete=False,
+                    ) as fh:
+                        tmp_path = fh.name
+                        fh.write(body)
+                    os.replace(tmp_path, path)
+                    tmp_path = None
+                finally:
+                    if tmp_path and os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
             count += 1
             files.append(
                 {
@@ -918,6 +972,10 @@ def render(t: Thread) -> str:
             "the reply list shows only what the public page exposes without a "
             "login, so its count is a floor, not a total."
         )
+    if t.quotes_truncated:
+        notes.append(
+            f"quoted-post traversal stopped at the safety cap of {MAX_QUOTED_POSTS} unique posts."
+        )
     notes += t.media_notes
     if notes:
         lines += ["", "[x-thread] notes:"]
@@ -981,6 +1039,7 @@ def to_json(t: Thread) -> dict:
             "tco_remaining": len(re.findall(r"https://t\.co/\w+", render(t))),
             "start_page_ok": t.start_page_ok,
             "uncompleted_longform": t.uncompleted_longform,
+            "quotes_truncated": t.quotes_truncated,
         },
     }
 
