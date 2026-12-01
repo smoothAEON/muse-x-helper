@@ -40,6 +40,7 @@ import os
 import re
 import sys
 import time
+import tempfile
 import urllib.request
 import urllib.error
 from urllib.parse import urlparse, parse_qs
@@ -50,6 +51,7 @@ USER_AGENT = (
 )
 CDN_HOST = "cdn.syndication.twimg.com"
 MAX_HOPS = 12
+MAX_QUOTED_POSTS = 100
 PAGE_ATTEMPTS = 4
 SYND_TIMEOUT = 10
 PAGE_TIMEOUT = 20
@@ -84,27 +86,41 @@ def id_cmp_key(post_id: str):
 
 
 def status_target(url: str):
-    """Return (author, start_id) for direct, mirror and oembed URLs."""
-    m = STATUS_URL.search(url)
-    if m:
-        return m.group(1), m.group(2)
+    """Return (author, post_id) only for a supported, explicitly allowed URL."""
+    value = url.strip()
+    if re.fullmatch(r"\d{5,25}", value):
+        return None, value
+
     try:
-        u = urlparse(url)
+        parsed = urlparse(value)
+        if parsed.scheme not in {"http", "https"}:
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        default_port = 443 if parsed.scheme == "https" else 80
+        if parsed.port not in (None, default_port):
+            return None
     except ValueError:
         return None
-    if u.hostname and MIRROR_HOST.match(u.hostname):
-        m = re.match(r"^/([^/]+)/status(?:es)?/(\d+)", u.path)
-        if m:
-            return m.group(1), m.group(2)
-        return None
-    if u.hostname == "publish.twitter.com":
-        inner = parse_qs(u.query).get("url", [None])[0]
-        if inner:
-            m = STATUS_URL.search(inner)
-            if m:
-                return m.group(1), m.group(2)
-    if re.fullmatch(r"\d{5,25}", url.strip()):
-        return None, url.strip()
+
+    host = (parsed.hostname or "").lower()
+    if host == "publish.twitter.com":
+        inner = parse_qs(parsed.query).get("url", [None])[0]
+        return status_target(inner) if inner else None
+
+    allowed_x_hosts = {
+        "x.com", "www.x.com", "mobile.x.com", "m.x.com",
+        "twitter.com", "www.twitter.com", "mobile.twitter.com", "m.twitter.com",
+    }
+    allowed_mirror_hosts = {
+        "fxtwitter.com", "api.fxtwitter.com",
+        "vxtwitter.com", "api.vxtwitter.com",
+    }
+    match = re.fullmatch(r"/([A-Za-z0-9_]+)/status(?:es)?/(\d+)/?", parsed.path)
+    if host in allowed_x_hosts and match:
+        return match.group(1), match.group(2)
+    if host in allowed_mirror_hosts and match:
+        return match.group(1), match.group(2)
     return None
 
 # --- transport ---------------------------------------------------------------
@@ -590,6 +606,7 @@ class Thread:
         self.start_page_ok = True
         self.uncompleted_longform = 0
         self.media_notes = []
+        self.quotes_truncated = False
 
 
 def adopt(t: Thread, post: dict, known: set) -> bool:
@@ -728,6 +745,11 @@ def build(start_id: str) -> Thread:
     info = {}
     for p in t.posts:
         for q in p["quotes"]:
+            if q["id"] in info:
+                continue
+            if len(info) >= MAX_QUOTED_POSTS:
+                t.quotes_truncated = True
+                continue
             info[q["id"]] = {"q": q, "quote_of": p["id"]}
     order = list(info.keys())
     done = set()
@@ -751,7 +773,9 @@ def build(start_id: str) -> Thread:
             qt = j.get("quoted_tweet") or {}
             if qt.get("id_str"):
                 nid = str(qt["id_str"])
-                if nid not in info:
+                if nid not in info and len(info) >= MAX_QUOTED_POSTS:
+                    t.quotes_truncated = True
+                elif nid not in info:
                     info[nid] = {
                         "q": {
                             "id": nid,
@@ -849,17 +873,25 @@ def fetch_media(posts) -> list:
                     failed += 1
                     continue
                 os.makedirs(os.path.dirname(path), exist_ok=True)
-                tmp_path = path + ".part"
+                tmp_path = None
                 try:
-                    with open(tmp_path, "wb") as fh:
+                    with tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        prefix=".x-thread-",
+                        suffix=".part",
+                        dir=os.path.dirname(path),
+                        delete=False,
+                    ) as fh:
+                        tmp_path = fh.name
                         fh.write(body)
                     os.replace(tmp_path, path)
+                    tmp_path = None
                 finally:
-                    try:
-                        if os.path.exists(tmp_path):
+                    if tmp_path and os.path.exists(tmp_path):
+                        try:
                             os.remove(tmp_path)
-                    except OSError:
-                        pass
+                        except OSError:
+                            pass
             count += 1
             files.append(
                 {
@@ -940,6 +972,10 @@ def render(t: Thread) -> str:
             "the reply list shows only what the public page exposes without a "
             "login, so its count is a floor, not a total."
         )
+    if t.quotes_truncated:
+        notes.append(
+            f"quoted-post traversal stopped at the safety cap of {MAX_QUOTED_POSTS} unique posts."
+        )
     notes += t.media_notes
     if notes:
         lines += ["", "[x-thread] notes:"]
@@ -1003,6 +1039,7 @@ def to_json(t: Thread) -> dict:
             "tco_remaining": len(re.findall(r"https://t\.co/\w+", render(t))),
             "start_page_ok": t.start_page_ok,
             "uncompleted_longform": t.uncompleted_longform,
+            "quotes_truncated": t.quotes_truncated,
         },
     }
 
@@ -1124,135 +1161,6 @@ def main(argv=None) -> int:
             except OSError:
                 pass
     return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-
-# --- rendering ---------------------------------------------------------------
-
-
-def post_text(p: dict) -> str:
-    return expand_links(p.get("full_text") or p["text"], p["links"])
-
-
-def render(t: Thread) -> str:
-    head = (
-        f"[x-thread] @{t.posts[0]['author']} / {len(t.posts)} posts / "
-        f"root={t.posts[0]['id']} / start={t.start_id}"
-    )
-    lines = [head]
-    for i, p in enumerate(t.posts):
-        lines += ["", f"{i + 1}. {p['id']} · {p.get('created_at') or '?'}{_fav_suffix(p)}", post_text(p)]
-        for f in p.get("media_files") or []:
-            lines.append(_media_line(f))
-    if t.quoted:
-        lines += ["", f"[x-thread] quoted by the thread ({len(t.quoted)}):"]
-        for q in t.quoted:
-            lines.append(f"- {q['id']} · @{q['author']} · quoted by {q['quote_of']}{_fav_suffix(q)}")
-            lines.append(f"  {expand_links(q['text'], q['links']).replace(chr(10), ' ')}")
-            for f in q.get("media_files") or []:
-                lines.append(f"  {_media_line(f)}")
-    if t.ancestors:
-        lines += [
-            "",
-            f"[x-thread] start path between the start post and the root, "
-            f"by other authors ({len(t.ancestors)}):",
-        ]
-        for p in t.ancestors:
-            lines.append(f"- {p['id']} · @{p['author']} · {p.get('created_at') or '?'}{_fav_suffix(p)} → {p['parent'] or '-'}")
-            lines.append(f"  {post_text(p).replace(chr(10), ' ')}")
-            for f in p.get("media_files") or []:
-                lines.append(f"  {_media_line(f)}")
-    if t.replies:
-        lines += ["", f"[x-thread] replies by others ({len(t.replies)}):"]
-        for p in t.replies:
-            lines.append(f"- {p['id']} · @{p['author']} · {p.get('created_at') or '?'} → {p['parent']}")
-            lines.append(f"  {post_text(p).replace(chr(10), ' ')}")
-    notes = []
-    if not t.start_page_ok:
-        notes.append(
-            "the start post's page could not be fetched, so the continuation, "
-            "the replies and long-form completion may be missing. The posts "
-            "above come from syndication and are complete as far as they go."
-        )
-    if t.uncompleted_longform:
-        notes.append(
-            f"{t.uncompleted_longform} long-form post(s) could not be completed "
-            "from their pages, so their text may be truncated."
-        )
-    if t.replies:
-        notes.append(
-            "the reply list shows only what the public page exposes without a "
-            "login, so its count is a floor, not a total."
-        )
-    notes += t.media_notes
-    if notes:
-        lines += ["", "[x-thread] notes:"]
-        lines += [f"- {n}" for n in notes]
-    return "\n".join(lines)
-
-
-def to_json(t: Thread) -> dict:
-    def shape(p, full=False, fav=True):
-        d = {
-            "id": p["id"],
-            "author": p["author"],
-            "created_at": p.get("created_at"),
-            "text": post_text(p),
-            "is_note": p["is_note"],
-            "is_article": p.get("is_article", False),
-            "article_title": p.get("article_title"),
-            "note_completed": bool(p.get("full_text")),
-            "parent": p["parent"],
-            "url": f"https://x.com/{p['author']}/status/{p['id']}",
-        }
-        if fav and isinstance(p.get("favorite_count"), int):
-            d["favorite_count"] = p["favorite_count"]
-        if p.get("media_files"):
-            d["media"] = p["media_files"]
-        return d
-
-    def _shape_quoted(q):
-        d = {
-            "id": q["id"],
-            "author": q["author"],
-            "text": expand_links(q["text"], q["links"]),
-            "quote_of": q["quote_of"],
-            "url": f"https://x.com/{q['author']}/status/{q['id']}",
-        }
-        if isinstance(q.get("favorite_count"), int):
-            d["favorite_count"] = q["favorite_count"]
-        if q.get("media_files"):
-            d["media"] = q["media_files"]
-        return d
-
-    chain_ok = all(
-        i == 0 or any(q["id"] == p["parent"] for q in t.posts)
-        for i, p in enumerate(t.posts)
-    )
-    return {
-        "start_id": t.start_id,
-        "root_id": t.posts[0]["id"] if t.posts else None,
-        "author": t.posts[0]["author"] if t.posts else None,
-        "posts": [shape(p) for p in t.posts],
-        "ancestors": [shape(p) for p in t.ancestors],
-        "replies": [shape(p, fav=False) for p in t.replies],
-        "quoted": [_shape_quoted(q) for q in t.quoted],
-        "excluded": t.excluded,
-        "diagnostics": {
-            "chain_ok": chain_ok,
-            "start_included": any(
-                p["id"] == t.start_id for p in t.posts + t.ancestors + t.replies
-            ),
-            "notes_completed": sum(1 for p in t.posts if p.get("full_text")),
-            "tco_remaining": len(re.findall(r"https://t\.co/\w+", render(t))),
-            "start_page_ok": t.start_page_ok,
-            "uncompleted_longform": t.uncompleted_longform,
-        },
-    }
-
-
 
 
 if __name__ == "__main__":

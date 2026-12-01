@@ -46,6 +46,31 @@ class StatusTargetTests(unittest.TestCase):
     def test_bare_post_id(self):
         self.assertEqual(x_thread.status_target("123456789"), (None, "123456789"))
 
+
+    def test_reject_embedded_x_url_on_unrelated_host(self):
+        self.assertIsNone(
+            x_thread.status_target(
+                "https://evil.example/https://x.com/example/status/123456789"
+            )
+        )
+
+    def test_reject_non_web_scheme(self):
+        self.assertIsNone(
+            x_thread.status_target("ftp://x.com/example/status/123456789")
+        )
+
+    def test_reject_non_default_port(self):
+        self.assertIsNone(
+            x_thread.status_target("https://x.com:8443/example/status/123456789")
+        )
+
+    def test_reject_userinfo(self):
+        self.assertIsNone(
+            x_thread.status_target(
+                "https://attacker@x.com/example/status/123456789"
+            )
+        )
+
     def test_invalid_input(self):
         self.assertIsNone(x_thread.status_target("https://example.com/not-a-post"))
 
