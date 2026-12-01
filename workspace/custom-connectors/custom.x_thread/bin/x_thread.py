@@ -1092,6 +1092,11 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     global DIRECT_NETWORK, MEDIA_ENABLED
+    # Close sockets from any prior invocation before changing network mode.
+    # This prevents a previously opened direct socket from being reused after
+    # the caller omits the direct-network opt-in on a later invocation.
+    for client in (SYND_CLIENT, PAGE_CLIENT, MEDIA_CLIENT):
+        client.close()
     DIRECT_NETWORK = False
     MEDIA_ENABLED = False
     if args.direct_network:

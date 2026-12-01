@@ -138,8 +138,6 @@ class DnsParserTests(unittest.TestCase):
             directnet._read_name(packet, 12)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ResponseSizeLimitTests(unittest.TestCase):
@@ -213,6 +211,34 @@ class MediaPayloadTests(unittest.TestCase):
         self.assertFalse(x_thread.supported_photo_bytes(b""))
 
 
+
+    def test_main_closes_connections_from_prior_invocation(self):
+        old_conn = x_thread.SYND_CLIENT.conn
+
+        class OldConnection:
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        fake = OldConnection()
+        x_thread.SYND_CLIENT.conn = fake
+        payload = {
+            "id_str": "123456789",
+            "user": {"screen_name": "test_user"},
+            "created_at": "now",
+            "text": "hello",
+        }
+        try:
+            with mock.patch.object(x_thread.SYND, "fetch", return_value=payload):
+                with mock.patch.dict(os.environ, {"X_THREAD_ALLOW_DIRECT_NETWORK": ""}):
+                    with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(x_thread.main(["123456789", "--mode", "post"]), 0)
+            self.assertTrue(fake.closed)
+            self.assertIsNone(x_thread.SYND_CLIENT.conn)
+        finally:
+            x_thread.SYND_CLIENT.conn = old_conn
+
 class CliPermissionTests(unittest.TestCase):
     def test_direct_network_requires_environment_opt_in(self):
         old_direct = x_thread.DIRECT_NETWORK
@@ -250,3 +276,5 @@ class CliPermissionTests(unittest.TestCase):
         finally:
             x_thread.DIRECT_NETWORK = old_direct
             x_thread.MEDIA_ENABLED = old_media
+if __name__ == "__main__":
+    unittest.main()
