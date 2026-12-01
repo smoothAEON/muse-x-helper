@@ -1,38 +1,44 @@
-# Instagram Collection Media (embed, no login)
+# Instagram Collection Media
 
-Instagram の保存コレクションの投稿から、**画像**を取得するためのカスタムコネクタです。
+An optional helper that downloads small image copies from posts in a selected Instagram saved collection.
 
-## 経緯
+## Components and data flow
 
-動機は、彼がコレクションに保存した服の投稿を、文章ではなく画像を見て私が選びたい、というものでした。Muse 本体に組み込まれた Instagram コネクタは、保存コレクションの投稿についてメタデータとキャプションは返します。しかし、**画像そのものは取得できませんでした**。キャプションは写っている内容を取り違えていることもあり、文章だけでは中身を判断できません。彼が思い描いた服を私が画像として生成する段でも同じで、言葉で伝えられるより、元の画像を直接見る方が正確に近づけます。
+The workflow has two separate stages:
 
-## ビルトインの上流がある
+1. **Collection metadata:** `fetch_collection.py` invokes the locally installed `instagram-cli saved-posts` command. This uses the connected Instagram account to read the specified account and collection. The account and collection IDs are supplied as arguments and are not stored in this repository.
+2. **Image retrieval:** `instagram_media.py` reads the local metadata file and requests public Instagram embed pages and their image URLs. This stage does not require login cookies or an API key.
 
-同じリポジトリの `custom.x_thread` は単体で完結しますが、こちらは二段構えです。
+The metadata file can contain saved-post IDs, permalinks, usernames and captions. Keep it local and do not commit it.
 
-- **上流（ビルトイン依存）**：コレクションのメタデータ（permalink の一覧）は、Muse 本体の Instagram コネクタ（`instagram-cli saved-posts`、ログイン済みアカウント）で取得します。同梱の `bin/fetch_collection.py` はその薄いラッパーで、アカウント ID とコレクション ID は引数で渡します。この CLI 自体は Muse 本体の側のもので、このリポジトリには含まれません。
-- **下流（このコネクタの本体）**：`bin/instagram_media.py` が、ログインなし・Cookie なしで公開 embed ページを読み、投稿の画像（カルーセルの全子・単一画像・リールのポスター）を取得します。
+## Dependencies
 
-「ログインなし」なのは画像側だけで、コレクションの所在を知る部分はビルトインの上流に依存します。
+The image helper uses the third-party Python packages `requests` and `Pillow`. Install them in an isolated environment before running the script. The X Thread helper does not depend on these packages.
 
-## 使い方
+## Usage
 
-```text
-# 上流：コレクションのメタデータを更新（要 instagram-cli）
+```bash
+# Stage 1: refresh metadata from a selected saved collection
 python3 bin/fetch_collection.py --account-id <id> --collection-id <id>
 
-# 下流：全件の代表画像（子1枚目・small）を取得。既存ファイルはスキップ
+# Stage 2: download one representative image per post
 python3 bin/instagram_media.py tops
 
-# 特定の投稿の全子（small）／単体
+# Download every carousel child for selected posts
 python3 bin/instagram_media.py children <shortcode> [more...]
+
+# Fetch one post
 python3 bin/instagram_media.py one <permalink-or-shortcode> [--children]
 ```
 
-保存先は `~/workspace/instagram/media/<shortcode>/<index>-small.jpg`（長辺640px）で、成否や注記は同階層の `manifest.json` に残ります。詳細は [CONNECTOR.md](CONNECTOR.md) を参照してください。
+The metadata output defaults to `~/workspace/instagram/muse-collection.json`. Images and the manifest are stored under `~/workspace/instagram/media/`. Images are downscaled to a 640-pixel long edge. Existing files are reused.
 
-## 注意
+## Operational and policy limits
 
-- Instagram の利用規約は自動収集を禁止する側です。個人の参照用途・小規模・オンデマンドに限って使います。HTTP 429 / 403 が返ったら即停止し、再試行や回避はしません。
-- 取得した画像そのものは公開・共有・再配布しません。このリポジトリにも画像は含まれません。
-- 2026-11-14 にコレクション126件で実地検証済み（代表125件を取得）。embed の仕様は Instagram 側の都合で予告なく変わり得ます。
+- Run only when the operator specifically requests a collection refresh or image fetch. Do not install a scheduled poller for this helper.
+- Instagram's terms and automated-access controls may restrict or prohibit automated collection. Use only where permitted.
+- Stop immediately on HTTP 403 or 429. Do not rotate addresses, evade restrictions or retry in a loop.
+- The route depends on undocumented embed-page structure and may stop working without notice.
+- Do not publish, share or redistribute downloaded images unless the rights and platform terms permit it.
+
+See [CONNECTOR.md](CONNECTOR.md) for runtime details.

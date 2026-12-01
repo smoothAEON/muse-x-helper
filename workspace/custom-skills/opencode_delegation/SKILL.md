@@ -1,9 +1,15 @@
 # Delegate to the OpenCode LXC
 
-Pick the LXC agent by whether the run may change things (nyanshiba's guidance, 2026-11-12).
+Use delegation only when the task benefits from a separate execution environment.
 
-- For a research-only task （調査タスク, no implementation), use the plan-restricted agent on the LXC. It is build-auto without implementation capability, so the brief does not need defensive no-install/no-write cautions.
+## Select the execution profile
 
-- Use build-auto for runs that may actually build or change things.
+- For research-only work, use a read-only or plan-restricted profile.
+- Use a build-capable profile only after the operator explicitly authorizes implementation.
+- Do not assume that a task request authorizes installation, file deletion, deployment, credential use or external data transmission.
 
-- Respect the operating boundary agreed with the user for the target host; stop for the user's say-so before irreversible steps or anything that transmits data externally.
+## Define the boundary before delegating
+
+State the exact repository or working directory, permitted files, allowed network destinations, available credentials and actions that require approval. Stop before irreversible changes or external side effects unless the operator has explicitly approved them.
+
+Review the resulting diff, commands and generated files before accepting the work.
