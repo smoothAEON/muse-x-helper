@@ -790,13 +790,13 @@ def _media_path(post_id: str, index: int, url: str) -> str:
     parsed = urlparse(url)
     if (
         parsed.scheme != "https"
-        or parsed.hostname not in {"pbs.twimg.com"}
+        or parsed.hostname != "pbs.twimg.com"
         or parsed.username is not None
         or parsed.password is not None
         or parsed.port not in (None, 443)
     ):
         raise ValueError("refusing media URL outside https://pbs.twimg.com")
-    if not re.fullmatch(r"\\d{1,25}", str(post_id)):
+    if not re.fullmatch(r"\d{1,25}", str(post_id)):
         raise ValueError("invalid post id for media path")
     ext = os.path.splitext(parsed.path)[1].lower()
     if ext not in (".jpg", ".jpeg", ".png", ".webp"):
@@ -804,6 +804,83 @@ def _media_path(post_id: str, index: int, url: str) -> str:
     return os.path.join(MEDIA_DIR, post_id, f"{index}-{MEDIA_VARIANT}{ext}")
 
 
+def _fav_suffix(p: dict) -> str:
+    n = p.get("favorite_count")
+    return f" · fav {n}" if isinstance(n, int) else ""
+
+
+def _media_line(f: dict) -> str:
+    dims = f"{f['width']}x{f['height']}" if f.get("width") and f.get("height") else ""
+    return f"[media] photo {dims} -> {f['path']}".replace("  ", " ")
+
+
+def fetch_media(posts) -> list:
+    """Download photos from the pinned X media host; never trust payload URLs."""
+    notes = []
+    failed = 0
+    count = 0
+    capped = False
+    for p in posts:
+        files = []
+        for i, m in enumerate(p.get("media") or []):
+            if count >= MEDIA_MAX_FILES:
+                capped = True
+                break
+            try:
+                path = _media_path(p["id"], i + 1, m["url"])
+            except (KeyError, TypeError, ValueError):
+                failed += 1
+                continue
+            if not (os.path.isfile(path) and os.path.getsize(path) > 0):
+                req = urlparse(m["url"]).path + f"?name={MEDIA_VARIANT}"
+                try:
+                    status, _h, body = MEDIA_CLIENT.get(
+                        req,
+                        headers={"user-agent": USER_AGENT, "accept": "image/*,*/*"},
+                    )
+                except Exception as e:
+                    if DIRECT_NETWORK:
+                        raise _directnet().DirectError(
+                            f"direct: media fetch failed for post {p['id']}: {e}"
+                        )
+                    failed += 1
+                    continue
+                if status != 200 or not body or len(body) > MEDIA_MAX_BYTES:
+                    failed += 1
+                    continue
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                tmp_path = path + ".part"
+                try:
+                    with open(tmp_path, "wb") as fh:
+                        fh.write(body)
+                    os.replace(tmp_path, path)
+                finally:
+                    try:
+                        if os.path.exists(tmp_path):
+                            os.remove(tmp_path)
+                    except OSError:
+                        pass
+            count += 1
+            files.append(
+                {
+                    "type": "photo",
+                    "width": m.get("width"),
+                    "height": m.get("height"),
+                    "path": path,
+                    "url": m["url"],
+                    "medium_url": m["url"] + "?name=medium",
+                }
+            )
+        if files:
+            p["media_files"] = files
+    if capped:
+        notes.append(
+            f"media download stopped after {MEDIA_MAX_FILES} files (run cap); "
+            "later images were not fetched."
+        )
+    if failed:
+        notes.append(f"{failed} image(s) could not be downloaded.")
+    return notes
 
 
 # --- rendering ---------------------------------------------------------------
@@ -1176,123 +1253,6 @@ def to_json(t: Thread) -> dict:
     }
 
 
-def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Fetch an X post/thread without a browser.")
-    ap.add_argument("target", help="status URL (x/twitter/fxtwitter/vxtwitter/oembed) or bare post ID")
-    ap.add_argument("--json", action="store_true", help="emit structured JSON instead of the text digest")
-    ap.add_argument(
-        "--mode",
-        choices=["thread", "post"],
-        default="thread",
-        help="thread builds the whole author thread (default). post reads only the one post via syndication, with no page fetch.",
-    )
-    ap.add_argument(
-        "--direct-network",
-        action="store_true",
-        help="connect directly to the origin, ignoring any forward proxy in the environment. Names are resolved from a local zone file or DNS-over-HTTPS. Fail-closed: a direct failure exits with code 4 and never falls back to the proxy.",
-    )
-    ap.add_argument(
-        "--media",
-        action="store_true",
-        help="also download photo attachments (small variant) to ~/workspace/x-thread-media/<post id>/ and list the saved paths in the output. Videos and GIFs are not supported.",
-    )
-    args = ap.parse_args(argv)
-
-    global DIRECT_NETWORK, MEDIA_ENABLED
-    if args.direct_network:
-        DIRECT_NETWORK = True
-    if args.media:
-        MEDIA_ENABLED = True
-
-    target = status_target(args.target)
-    if target is None:
-        print(f"error: not an X status URL or post ID: {args.target}", file=sys.stderr)
-        return 2
-    _author_hint, start_id = target
-
-    if args.mode == "post":
-        try:
-            j = SYND.fetch(start_id)
-        except Exception as e:
-            if DIRECT_NETWORK:
-                print(f"error: direct-network failed: {e}", file=sys.stderr)
-                return 4
-            raise
-        if not j or "__status" in j:
-            print(f"error: post {start_id} unavailable via syndication", file=sys.stderr)
-            return 3
-        p = to_tweet(j)
-        media_notes = []
-        if MEDIA_ENABLED:
-            try:
-                media_notes = fetch_media([p])
-            except Exception as e:
-                if DIRECT_NETWORK:
-                    print(f"error: direct-network failed: {e}", file=sys.stderr)
-                    return 4
-                raise
-        if args.json:
-            pd = {
-                "id": p["id"], "author": p["author"], "created_at": p["created_at"],
-                "text": post_text(p), "is_note": p["is_note"],
-                "is_article": p["is_article"], "article_title": p["article_title"],
-                "parent": p["parent"],
-                "url": f"https://x.com/{p['author']}/status/{p['id']}",
-            }
-            if isinstance(p.get("favorite_count"), int):
-                pd["favorite_count"] = p["favorite_count"]
-            if p.get("media_files"):
-                pd["media"] = p["media_files"]
-            print(json.dumps({"posts": [pd]}, ensure_ascii=False, indent=2))
-        else:
-            print(f"[x-thread] @{p['author']} / 1 post / start={start_id}")
-            print(f"\n1. {p['id']} · {p.get('created_at') or '?'}{_fav_suffix(p)}")
-            print(post_text(p))
-            for f in p.get("media_files") or []:
-                print(_media_line(f))
-            if p["is_note"] or p["is_article"]:
-                print("\n[x-thread] long-form post: text may be truncated in post mode. Use --mode thread for the full text.")
-            if media_notes:
-                print("\n[x-thread] notes:")
-                for n in media_notes:
-                    print(f"- {n}")
-        return 0
-
-    try:
-        t = build(start_id)
-    except LookupError:
-        print(f"error: start post {start_id} unavailable via syndication", file=sys.stderr)
-        return 3
-    except Exception as e:
-        if DIRECT_NETWORK:
-            print(f"error: direct-network failed: {e}", file=sys.stderr)
-            return 4
-        raise
-
-    if MEDIA_ENABLED:
-        try:
-            t.media_notes = fetch_media(
-                list(t.posts) + list(t.ancestors) + list(t.quoted)
-            )
-        except Exception as e:
-            if DIRECT_NETWORK:
-                print(f"error: direct-network failed: {e}", file=sys.stderr)
-                return 4
-            raise
-
-    if args.json:
-        print(json.dumps(to_json(t), ensure_ascii=False, indent=2))
-    else:
-        digest = render(t)
-        print(digest)
-        if os.environ.get("X_THREAD_DEBUG") == "1":
-            path = os.environ.get("X_THREAD_RENDER", "/tmp/x-thread-render.txt")
-            try:
-                with open(path, "a", encoding="utf-8") as fh:
-                    fh.write(f"\n########## start={start_id} ##########\n{digest}\n")
-            except OSError:
-                pass
-    return 0
 
 
 if __name__ == "__main__":
