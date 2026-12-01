@@ -786,80 +786,271 @@ def build(start_id: str) -> Thread:
 
 
 def _media_path(post_id: str, index: int, url: str) -> str:
-    ext = os.path.splitext(urlparse(url).path)[1].lower()
+    """Build a deterministic path only for a trusted X media URL."""
+    parsed = urlparse(url)
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname not in {"pbs.twimg.com"}
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port not in (None, 443)
+    ):
+        raise ValueError("refusing media URL outside https://pbs.twimg.com")
+    if not re.fullmatch(r"\\d{1,25}", str(post_id)):
+        raise ValueError("invalid post id for media path")
+    ext = os.path.splitext(parsed.path)[1].lower()
     if ext not in (".jpg", ".jpeg", ".png", ".webp"):
         ext = ".jpg"
     return os.path.join(MEDIA_DIR, post_id, f"{index}-{MEDIA_VARIANT}{ext}")
 
 
-def _fav_suffix(p: dict) -> str:
-    n = p.get("favorite_count")
-    return f" · fav {n}" if isinstance(n, int) else ""
 
 
-def _media_line(f: dict) -> str:
-    dims = f"{f['width']}x{f['height']}" if f.get("width") and f.get("height") else ""
-    return f"[media] photo {dims} -> {f['path']}".replace("  ", " ")
+# --- rendering ---------------------------------------------------------------
 
 
-def fetch_media(posts) -> list:
-    """Download photos for an iterable of post/quoted dicts, setting
-    p["media_files"] on each that has any. Returns failure notes.
-    A transport failure in direct mode raises DirectError (exit 4);
-    HTTP errors and oversize bodies degrade to notes in both modes."""
+def post_text(p: dict) -> str:
+    return expand_links(p.get("full_text") or p["text"], p["links"])
+
+
+def render(t: Thread) -> str:
+    head = (
+        f"[x-thread] @{t.posts[0]['author']} / {len(t.posts)} posts / "
+        f"root={t.posts[0]['id']} / start={t.start_id}"
+    )
+    lines = [head]
+    for i, p in enumerate(t.posts):
+        lines += ["", f"{i + 1}. {p['id']} · {p.get('created_at') or '?'}{_fav_suffix(p)}", post_text(p)]
+        for f in p.get("media_files") or []:
+            lines.append(_media_line(f))
+    if t.quoted:
+        lines += ["", f"[x-thread] quoted by the thread ({len(t.quoted)}):"]
+        for q in t.quoted:
+            lines.append(f"- {q['id']} · @{q['author']} · quoted by {q['quote_of']}{_fav_suffix(q)}")
+            lines.append(f"  {expand_links(q['text'], q['links']).replace(chr(10), ' ')}")
+            for f in q.get("media_files") or []:
+                lines.append(f"  {_media_line(f)}")
+    if t.ancestors:
+        lines += [
+            "",
+            f"[x-thread] start path between the start post and the root, "
+            f"by other authors ({len(t.ancestors)}):",
+        ]
+        for p in t.ancestors:
+            lines.append(f"- {p['id']} · @{p['author']} · {p.get('created_at') or '?'}{_fav_suffix(p)} → {p['parent'] or '-'}")
+            lines.append(f"  {post_text(p).replace(chr(10), ' ')}")
+            for f in p.get("media_files") or []:
+                lines.append(f"  {_media_line(f)}")
+    if t.replies:
+        lines += ["", f"[x-thread] replies by others ({len(t.replies)}):"]
+        for p in t.replies:
+            lines.append(f"- {p['id']} · @{p['author']} · {p.get('created_at') or '?'} → {p['parent']}")
+            lines.append(f"  {post_text(p).replace(chr(10), ' ')}")
     notes = []
-    failed = 0
-    count = 0
-    capped = False
-    for p in posts:
-        files = []
-        for i, m in enumerate(p.get("media") or []):
-            if count >= MEDIA_MAX_FILES:
-                capped = True
-                break
-            path = _media_path(p["id"], i + 1, m["url"])
-            if not (os.path.isfile(path) and os.path.getsize(path) > 0):
-                req = urlparse(m["url"]).path + f"?name={MEDIA_VARIANT}"
-                try:
-                    status, _h, body = MEDIA_CLIENT.get(
-                        req,
-                        headers={"user-agent": USER_AGENT, "accept": "image/*,*/*"},
-                    )
-                except Exception as e:
-                    if DIRECT_NETWORK:
-                        raise _directnet().DirectError(
-                            f"direct: media fetch failed for post {p['id']}: {e}"
-                        )
-                    failed += 1
-                    continue
-                if status != 200 or not body or len(body) > MEDIA_MAX_BYTES:
-                    failed += 1
-                    continue
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                with open(path, "wb") as fh:
-                    fh.write(body)
-            count += 1
-            files.append(
-                {
-                    "type": "photo",
-                    "width": m.get("width"),
-                    "height": m.get("height"),
-                    "path": path,
-                    "url": m["url"],
-                    "medium_url": m["url"] + "?name=medium",
-                }
-            )
-        if files:
-            p["media_files"] = files
-    if capped:
+    if not t.start_page_ok:
         notes.append(
-            f"media download stopped after {MEDIA_MAX_FILES} files (run cap); "
-            "later images were not fetched."
+            "the start post's page could not be fetched, so the continuation, "
+            "the replies and long-form completion may be missing. The posts "
+            "above come from syndication and are complete as far as they go."
         )
-    if failed:
-        notes.append(f"{failed} image(s) could not be downloaded.")
-    return notes
+    if t.uncompleted_longform:
+        notes.append(
+            f"{t.uncompleted_longform} long-form post(s) could not be completed "
+            "from their pages, so their text may be truncated."
+        )
+    if t.replies:
+        notes.append(
+            "the reply list shows only what the public page exposes without a "
+            "login, so its count is a floor, not a total."
+        )
+    notes += t.media_notes
+    if notes:
+        lines += ["", "[x-thread] notes:"]
+        lines += [f"- {n}" for n in notes]
+    return "\n".join(lines)
 
+
+def to_json(t: Thread) -> dict:
+    def shape(p, full=False, fav=True):
+        d = {
+            "id": p["id"],
+            "author": p["author"],
+            "created_at": p.get("created_at"),
+            "text": post_text(p),
+            "is_note": p["is_note"],
+            "is_article": p.get("is_article", False),
+            "article_title": p.get("article_title"),
+            "note_completed": bool(p.get("full_text")),
+            "parent": p["parent"],
+            "url": f"https://x.com/{p['author']}/status/{p['id']}",
+        }
+        if fav and isinstance(p.get("favorite_count"), int):
+            d["favorite_count"] = p["favorite_count"]
+        if p.get("media_files"):
+            d["media"] = p["media_files"]
+        return d
+
+    def _shape_quoted(q):
+        d = {
+            "id": q["id"],
+            "author": q["author"],
+            "text": expand_links(q["text"], q["links"]),
+            "quote_of": q["quote_of"],
+            "url": f"https://x.com/{q['author']}/status/{q['id']}",
+        }
+        if isinstance(q.get("favorite_count"), int):
+            d["favorite_count"] = q["favorite_count"]
+        if q.get("media_files"):
+            d["media"] = q["media_files"]
+        return d
+
+    chain_ok = all(
+        i == 0 or any(q["id"] == p["parent"] for q in t.posts)
+        for i, p in enumerate(t.posts)
+    )
+    return {
+        "start_id": t.start_id,
+        "root_id": t.posts[0]["id"] if t.posts else None,
+        "author": t.posts[0]["author"] if t.posts else None,
+        "posts": [shape(p) for p in t.posts],
+        "ancestors": [shape(p) for p in t.ancestors],
+        "replies": [shape(p, fav=False) for p in t.replies],
+        "quoted": [_shape_quoted(q) for q in t.quoted],
+        "excluded": t.excluded,
+        "diagnostics": {
+            "chain_ok": chain_ok,
+            "start_included": any(
+                p["id"] == t.start_id for p in t.posts + t.ancestors + t.replies
+            ),
+            "notes_completed": sum(1 for p in t.posts if p.get("full_text")),
+            "tco_remaining": len(re.findall(r"https://t\.co/\w+", render(t))),
+            "start_page_ok": t.start_page_ok,
+            "uncompleted_longform": t.uncompleted_longform,
+        },
+    }
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Fetch an X post/thread without a browser.")
+    ap.add_argument("target", help="status URL (x/twitter/fxtwitter/vxtwitter/oembed) or bare post ID")
+    ap.add_argument("--json", action="store_true", help="emit structured JSON instead of the text digest")
+    ap.add_argument(
+        "--mode",
+        choices=["thread", "post"],
+        default="thread",
+        help="thread builds the whole author thread (default). post reads only the one post via syndication, with no page fetch.",
+    )
+    ap.add_argument(
+        "--direct-network",
+        action="store_true",
+        help="connect directly to the origin, ignoring any forward proxy in the environment. Names are resolved from a local zone file or DNS-over-HTTPS. Fail-closed: a direct failure exits with code 4 and never falls back to the proxy.",
+    )
+    ap.add_argument(
+        "--media",
+        action="store_true",
+        help="also download photo attachments (small variant) to ~/workspace/x-thread-media/<post id>/ and list the saved paths in the output. Videos and GIFs are not supported.",
+    )
+    args = ap.parse_args(argv)
+
+    global DIRECT_NETWORK, MEDIA_ENABLED
+    if args.direct_network:
+        DIRECT_NETWORK = True
+    if args.media:
+        MEDIA_ENABLED = True
+
+    target = status_target(args.target)
+    if target is None:
+        print(f"error: not an X status URL or post ID: {args.target}", file=sys.stderr)
+        return 2
+    _author_hint, start_id = target
+
+    if args.mode == "post":
+        try:
+            j = SYND.fetch(start_id)
+        except Exception as e:
+            if DIRECT_NETWORK:
+                print(f"error: direct-network failed: {e}", file=sys.stderr)
+                return 4
+            raise
+        if not j or "__status" in j:
+            print(f"error: post {start_id} unavailable via syndication", file=sys.stderr)
+            return 3
+        p = to_tweet(j)
+        media_notes = []
+        if MEDIA_ENABLED:
+            try:
+                media_notes = fetch_media([p])
+            except Exception as e:
+                if DIRECT_NETWORK:
+                    print(f"error: direct-network failed: {e}", file=sys.stderr)
+                    return 4
+                raise
+        if args.json:
+            pd = {
+                "id": p["id"], "author": p["author"], "created_at": p["created_at"],
+                "text": post_text(p), "is_note": p["is_note"],
+                "is_article": p["is_article"], "article_title": p["article_title"],
+                "parent": p["parent"],
+                "url": f"https://x.com/{p['author']}/status/{p['id']}",
+            }
+            if isinstance(p.get("favorite_count"), int):
+                pd["favorite_count"] = p["favorite_count"]
+            if p.get("media_files"):
+                pd["media"] = p["media_files"]
+            print(json.dumps({"posts": [pd]}, ensure_ascii=False, indent=2))
+        else:
+            print(f"[x-thread] @{p['author']} / 1 post / start={start_id}")
+            print(f"\n1. {p['id']} · {p.get('created_at') or '?'}{_fav_suffix(p)}")
+            print(post_text(p))
+            for f in p.get("media_files") or []:
+                print(_media_line(f))
+            if p["is_note"] or p["is_article"]:
+                print("\n[x-thread] long-form post: text may be truncated in post mode. Use --mode thread for the full text.")
+            if media_notes:
+                print("\n[x-thread] notes:")
+                for n in media_notes:
+                    print(f"- {n}")
+        return 0
+
+    try:
+        t = build(start_id)
+    except LookupError:
+        print(f"error: start post {start_id} unavailable via syndication", file=sys.stderr)
+        return 3
+    except Exception as e:
+        if DIRECT_NETWORK:
+            print(f"error: direct-network failed: {e}", file=sys.stderr)
+            return 4
+        raise
+
+    if MEDIA_ENABLED:
+        try:
+            t.media_notes = fetch_media(
+                list(t.posts) + list(t.ancestors) + list(t.quoted)
+            )
+        except Exception as e:
+            if DIRECT_NETWORK:
+                print(f"error: direct-network failed: {e}", file=sys.stderr)
+                return 4
+            raise
+
+    if args.json:
+        print(json.dumps(to_json(t), ensure_ascii=False, indent=2))
+    else:
+        digest = render(t)
+        print(digest)
+        if os.environ.get("X_THREAD_DEBUG") == "1":
+            path = os.environ.get("X_THREAD_RENDER", "/tmp/x-thread-render.txt")
+            try:
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write(f"\n########## start={start_id} ##########\n{digest}\n")
+            except OSError:
+                pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 # --- rendering ---------------------------------------------------------------
 
